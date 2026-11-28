@@ -55,7 +55,8 @@ Aplikasi Instant Replay ultra-ringan dalam satu file portable tanpa service back
 - **Mode Bitrate VBR & CBR**: Pilih **Peak-Constrained VBR** (hemat RAM & ukuran file saat layar tenang) atau **CBR** (bitrate konstan stabil untuk editing & streaming) langsung di tab **Video**.
 - **Akurasi Warna BT.709**: Tag metadata warna BT.709 ditulis eksplisit agar hasil klip di Discord, YouTube, dan media player tidak pucat atau meleset.
 - **High-Res Waitable Timer + MMCSS**: Pacing frame presisi tinggi (`Capture` thread priority) serta *idle-frame NV12 reuse* saat layar statis untuk menjaga penggunaan CPU & GPU serendah mungkin.
-- **Game Stretched 4:3, Flip-Model & Alt+Tab**: Menangani perubahan resolusi (`CopySubresourceRegion`), pemulihan otomatis saat Alt+Tab (`DXGI_ERROR_ACCESS_LOST`), serta *fallback* GPU **Windows.Graphics.Capture (WGC)** agar game DirectX/MPO (seperti VALORANT) tetap terekam penuh tanpa tembus ke Desktop.
+- **Game Stretched 4:3, Flip-Model & Alt+Tab**: Menangani perubahan resolusi (`CopySubresourceRegion` + pembersihan bar letterbox), pemulihan otomatis saat Alt+Tab/ganti mode (`DXGI_ERROR_ACCESS_LOST` + `IDXGIFactory1::IsCurrent`), *fallback* GPU **Windows.Graphics.Capture (WGC)**, serta indikator otomatis di UI bila game aktif dilindungi anti-capture DWM (`WDA_EXCLUDEFROMCAPTURE` / `WDA_MONITOR`).
+- **Sinkronisasi Audio-Video Terkunci**: Timeline audio terkunci langsung ke frame video dengan `MF_SINK_WRITER_DISABLE_THROTTLING` sehingga bebas bug durasi melar atau *stall* saat Alt+Tab / *loading screen*.
 
 ### 2. Dua Mode Penyimpanan Buffer
 - **RAM Ring Buffer**: Zero-copy `Arc` segmen berputar di memori (`IStream`), **0% menulis ke SSD/NVMe** selama menunggu momen klip, dan penggabungan instan saat disimpan *(lengkap dengan estimasi ukuran buffer real-time)*.

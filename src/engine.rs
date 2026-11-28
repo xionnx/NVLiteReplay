@@ -99,7 +99,8 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Shell::SHCreateMemStream;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetDesktopWindow, GetForegroundWindow, GetWindowThreadProcessId, PostMessageW,
+    GetDesktopWindow, GetForegroundWindow, GetWindowDisplayAffinity, GetWindowThreadProcessId,
+    PostMessageW,
 };
 
 use crate::audio::{
@@ -117,6 +118,22 @@ pub const WM_APP_STATUS: u32 = 0x8000 + 101;
 pub const WM_APP_SAVED: u32 = 0x8000 + 102;
 pub const WM_APP_VOICE_TRIGGER: u32 = 0x8000 + 103;
 pub const WM_APP_UPDATE: u32 = 0x8000 + 104;
+
+#[cfg(test)]
+const WDA_MONITOR_FLAG: u32 = 0x0000_0001;
+pub const WDA_EXCLUDEFROMCAPTURE_FLAG: u32 = 0x0000_0011;
+
+/// Classifies a Win32 `GetWindowDisplayAffinity` value when the foreground window is
+/// excluded/protected from DWM screen capture (`WDA_EXCLUDEFROMCAPTURE` or `WDA_MONITOR`).
+pub fn capture_affinity_block_label(affinity: u32) -> Option<&'static str> {
+    if affinity == WDA_EXCLUDEFROMCAPTURE_FLAG {
+        Some("Exclude")
+    } else if affinity != 0 {
+        Some("Monitor")
+    } else {
+        None
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct DisplayTarget {
@@ -624,6 +641,7 @@ pub struct ReplayEngine {
     pub status_message: Mutex<String>,
     pub last_saved_file: Mutex<String>,
     pub last_foreground_game: Mutex<String>,
+    pub capture_blocked_app: Mutex<Option<(String, u32)>>,
 
     segments: Mutex<Vec<ReplaySegment>>,
     is_running: AtomicBool,
@@ -660,6 +678,7 @@ impl ReplayEngine {
             status_message: Mutex::new("Siap digunakan.".to_string()),
             last_saved_file: Mutex::new(String::new()),
             last_foreground_game: Mutex::new(initial_game),
+            capture_blocked_app: Mutex::new(None),
             segments: Mutex::new(Vec::new()),
             is_running: AtomicBool::new(false),
             is_stopping: AtomicBool::new(false),
@@ -677,8 +696,28 @@ impl ReplayEngine {
     }
 
     pub fn refresh_foreground_game(&self, custom_map: &str) -> String {
-        if let Some(exe_path) = detect_foreground_exe_path() {
+        if let Some((_pid, exe_path, affinity)) = detect_foreground_window_info() {
             let name = resolve_game_name_for_exe_path(&exe_path, custom_map);
+            let new_blocked = if capture_affinity_block_label(affinity).is_some() {
+                let label = if name.is_empty() {
+                    "Aplikasi".to_string()
+                } else {
+                    name.clone()
+                };
+                Some((label, affinity))
+            } else {
+                None
+            };
+            let mut changed = false;
+            if let Ok(mut guard) = self.capture_blocked_app.lock() {
+                if *guard != new_blocked {
+                    *guard = new_blocked;
+                    changed = true;
+                }
+            }
+            if changed {
+                self.notify_ui_status();
+            }
             if !name.is_empty() {
                 if let Ok(mut guard) = self.last_foreground_game.lock() {
                     *guard = name.clone();
@@ -978,6 +1017,9 @@ impl ReplayEngine {
         self.force_rotate.store(false, Ordering::Release);
 
         let cfg = self.config.lock().unwrap().clone();
+        if cfg.storage_mode == BufferStorageMode::DiskTempBuffer {
+            cleanup_dead_pid_temp_segments(&cfg.effective_temp_dir());
+        }
         let mode_str = if cfg.storage_mode == BufferStorageMode::RamRingBuffer {
             "RAM Buffer"
         } else {
@@ -1017,6 +1059,9 @@ impl ReplayEngine {
         }
         if let Ok(mut p) = self.video_pipeline_status.lock() {
             *p = "Standby".to_string();
+        }
+        if let Ok(mut b) = self.capture_blocked_app.lock() {
+            *b = None;
         }
         self.set_desktop_audio_label(String::new());
         self.current_fps_x10.store(0, Ordering::Relaxed);
@@ -1306,6 +1351,9 @@ impl ReplayEngine {
         if let Ok(mut p) = self.video_pipeline_status.lock() {
             *p = "Standby".to_string();
         }
+        if let Ok(mut b) = self.capture_blocked_app.lock() {
+            *b = None;
+        }
         self.set_desktop_audio_label(String::new());
     }
 
@@ -1505,8 +1553,10 @@ impl ReplayEngine {
             };
             let mut wgc_has_frame = false;
             let mut wgc_started_at = Instant::now();
-            let mut wgc_disabled_for_session = false;
+            let mut wgc_polls_without_frame: u32 = 0;
+            let mut wgc_retry_after: Option<Instant> = None;
             let mut dupl_lost_since: Option<Instant> = None;
+            let mut last_topology_check = Instant::now();
 
             let tex_desc = D3D11_TEXTURE2D_DESC {
                 Width: cap_width,
@@ -1811,7 +1861,6 @@ impl ReplayEngine {
             let pacing_timer = HighResWaitableTimer::new();
             let loop_clock = Instant::now();
             let mut fps_timer = Instant::now();
-            let mut seg_audio_clock = Instant::now();
             let mut fps_counter: u32 = 0;
             let mut next_frame_tick: u64 = 0;
 
@@ -1902,6 +1951,10 @@ impl ReplayEngine {
                         composite_dxgi_cursor = true;
                         if last_dupl_retry.elapsed() >= Duration::from_millis(250) {
                             last_dupl_retry = Instant::now();
+                            if !is_dxgi_factory_current(&device) {
+                                outcome = CaptureSessionOutcome::NeedsRestart;
+                                break;
+                            }
                             desk_dupl = try_create_output_duplication(
                                 &device,
                                 &target_mon.device_name,
@@ -1909,6 +1962,7 @@ impl ReplayEngine {
                             );
                             if desk_dupl.is_some() {
                                 dupl_lost_since = None;
+                                wgc_retry_after = None;
                                 need_size_check = true;
                                 last_valid_ring_slot = None;
                                 if let Some(ref mut comp) = cursor_comp {
@@ -1921,14 +1975,19 @@ impl ReplayEngine {
                                     break;
                                 }
                                 dupl_lost_since = None;
-                                if !wgc_disabled_for_session {
+                                let wgc_allowed = wgc_retry_after
+                                    .map(|until| Instant::now() >= until)
+                                    .unwrap_or(true);
+                                if wgc_allowed {
                                     if let Some(wgc) = WgcMonitorCapture::new(&device, target_mon) {
                                         wgc_cap = Some(wgc);
                                         wgc_has_frame = false;
                                         wgc_started_at = Instant::now();
+                                        wgc_polls_without_frame = 0;
                                         last_valid_ring_slot = None;
                                         set_cap_status("WGC GPU");
                                     } else {
+                                        wgc_retry_after = Some(Instant::now() + Duration::from_secs(10));
                                         captured_via_gpu = false;
                                         set_cap_status("GDI Fallback");
                                     }
@@ -1940,27 +1999,38 @@ impl ReplayEngine {
                         }
                     } else if last_dupl_retry.elapsed() >= Duration::from_secs(1) {
                         // Never stay permanently trapped in GDI BitBlt: periodically upgrade back to
-                        // DXGI (or WGC GPU if not already disabled) as soon as desktop allows it.
+                        // DXGI (or WGC GPU after cooldown) and restart session if display topology changed.
                         last_dupl_retry = Instant::now();
+                        if !is_dxgi_factory_current(&device) {
+                            outcome = CaptureSessionOutcome::NeedsRestart;
+                            break;
+                        }
                         desk_dupl = try_create_output_duplication(
                             &device,
                             &target_mon.device_name,
                             target_mon.output_index,
                         );
                         if desk_dupl.is_some() {
+                            wgc_retry_after = None;
                             need_size_check = true;
                             last_valid_ring_slot = None;
                             if let Some(ref mut comp) = cursor_comp {
                                 comp.on_duplication_reset();
                             }
                             set_cap_status("DXGI");
-                        } else if !wgc_disabled_for_session {
+                        } else if wgc_retry_after
+                            .map(|until| Instant::now() >= until)
+                            .unwrap_or(true)
+                        {
                             if let Some(wgc) = WgcMonitorCapture::new(&device, target_mon) {
                                 wgc_cap = Some(wgc);
                                 wgc_has_frame = false;
                                 wgc_started_at = Instant::now();
+                                wgc_polls_without_frame = 0;
                                 last_valid_ring_slot = None;
                                 set_cap_status("WGC GPU");
+                            } else {
+                                wgc_retry_after = Some(Instant::now() + Duration::from_secs(10));
                             }
                         }
                     }
@@ -2026,6 +2096,10 @@ impl ReplayEngine {
                         Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST || e.code().is_err() => {
                             drop(desk_dupl.take());
                             last_dupl_retry = Instant::now();
+                            if !is_dxgi_factory_current(&device) {
+                                outcome = CaptureSessionOutcome::NeedsRestart;
+                                break;
+                            }
                             desk_dupl = try_create_output_duplication(
                                 &device,
                                 &target_mon.device_name,
@@ -2047,6 +2121,13 @@ impl ReplayEngine {
                         Err(_) => {}
                     }
                 } else if let Some(ref mut wgc) = wgc_cap {
+                    if last_topology_check.elapsed() >= Duration::from_secs(2) {
+                        last_topology_check = Instant::now();
+                        if !is_dxgi_factory_current(&device) {
+                            outcome = CaptureSessionOutcome::NeedsRestart;
+                            break;
+                        }
+                    }
                     if wgc.acquire_latest_frame(
                         &device,
                         &context,
@@ -2060,15 +2141,20 @@ impl ReplayEngine {
                     ) {
                         gpu_screen_updated = true;
                         wgc_has_frame = true;
+                        wgc_polls_without_frame = 0;
+                    } else if !wgc_has_frame {
+                        wgc_polls_without_frame = wgc_polls_without_frame.saturating_add(1);
                     }
                     if wgc_has_frame {
                         captured_via_gpu = true;
                         composite_dxgi_cursor = false;
-                    } else if wgc_started_at.elapsed() >= Duration::from_millis(1500) {
-                        // Isolated/headless desktop where WGC never produces frames: release WGC
-                        // once for this session and fall back to GDI while continuing DXGI retries.
+                    } else if wgc_polls_without_frame >= 30
+                        && wgc_started_at.elapsed() >= Duration::from_millis(2000)
+                    {
+                        // WGC produced no initial frames (e.g., transient fullscreen transition or
+                        // headless desktop): cool down briefly instead of permanently banning WGC.
                         drop(wgc_cap.take());
-                        wgc_disabled_for_session = true;
+                        wgc_retry_after = Some(Instant::now() + Duration::from_secs(10));
                         last_dupl_retry = Instant::now();
                         set_cap_status("GDI Fallback");
                     }
@@ -2097,10 +2183,12 @@ impl ReplayEngine {
                     };
 
                     if captured_via_gpu {
-                        if need_ring_clear {
+                        let is_letterboxed = staging_w != cap_width || staging_h != cap_height;
+                        if need_ring_clear || is_letterboxed {
+                            let full_clear = need_ring_clear;
                             need_ring_clear = false;
                             let clear_black = [0.0f32, 0.0, 0.0, 1.0];
-                            if use_nv12 {
+                            if use_nv12 || !full_clear {
                                 context.ClearRenderTargetView(dst_bgra_rtv, &clear_black);
                             } else {
                                 for rtv in &gpu_rtv_ring {
@@ -2327,17 +2415,14 @@ impl ReplayEngine {
                         )
                     };
 
-                    // Guard against clock jump after sleep/stall and cap per-frame iterations so
-                    // audio writing can never hang `capture_loop` even if Media Foundation errors.
-                    let expected_now =
-                        (seg_audio_clock.elapsed().as_secs_f64() * 48_000.0) as i64;
-                    if expected_now - aw.audio_samples_written > 48_000 {
-                        aw.audio_samples_written = expected_now - AUDIO_CHUNK_FRAMES as i64;
-                    }
-                    for _ in 0..16 {
-                        let expected_audio_frames =
-                            (seg_audio_clock.elapsed().as_secs_f64() * 48_000.0) as i64;
-                        if expected_audio_frames - aw.audio_samples_written
+                    // Lock audio sample timeline strictly to the segment's encoded video timeline
+                    // (`aw.frames_written + 1`) so audio and video can NEVER skew apart across
+                    // Alt-Tab transitions, fullscreen mode switches, or GPU stalls (which would
+                    // otherwise create huge AAC timestamp jumps and multi-minute MP4 durations).
+                    let target_audio_frames =
+                        target_audio_samples_for_video_frames(aw.frames_written + 1, fps);
+                    for _ in 0..4 {
+                        if target_audio_frames - aw.audio_samples_written
                             < AUDIO_CHUNK_FRAMES as i64
                         {
                             break;
@@ -2545,7 +2630,6 @@ impl ReplayEngine {
                     next_w.seq_id = *next_seq_id;
                     *next_seq_id += 1;
                     active_writer = Some(next_w);
-                    seg_audio_clock = Instant::now();
                 }
             }
 
@@ -2664,6 +2748,72 @@ unsafe fn enum_monitors_gdi(gpu_name: &str) -> Vec<DisplayTarget> {
 
 unsafe fn set_capture_thread_dpi_aware() {
     let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+}
+
+fn target_audio_samples_for_video_frames(video_frames_written: u32, fps: u32) -> i64 {
+    ((video_frames_written as i64) * 48_000) / (fps.max(1) as i64)
+}
+
+/// Normalizes a per-segment sample timestamp relative to the segment's first sample and
+/// clamps any anomalous forward gap (> `max_gap_hns`) so corrupted or stalled segments
+/// can never inflate the merged MP4 duration beyond the video track length.
+fn normalize_merge_sample_time(
+    raw_ts: i64,
+    first_ts: &mut Option<i64>,
+    prev_end: i64,
+    max_gap_hns: i64,
+) -> i64 {
+    let base = *first_ts.get_or_insert(raw_ts);
+    let mut norm = raw_ts.saturating_sub(base).max(0);
+    if prev_end > 0 {
+        if norm < prev_end {
+            norm = prev_end;
+        } else if norm - prev_end > max_gap_hns {
+            norm = prev_end;
+        }
+    }
+    norm
+}
+
+/// Removes orphaned `seg_<dead_pid>_*.mp4` temp files left behind by crashed or force-killed
+/// previous runs while never touching files belonging to any currently running process.
+fn cleanup_dead_pid_temp_segments(temp_dir: &Path) {
+    let my_pid = std::process::id();
+    let Ok(entries) = fs::read_dir(temp_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("seg_") || !name.ends_with(".mp4") {
+            continue;
+        }
+        let rest = &name[4..name.len() - 4];
+        let Some((pid_str, _)) = rest.split_once('_') else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        if pid != 0 && pid != my_pid && !is_process_alive(pid) {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+unsafe fn is_dxgi_factory_current(device: &ID3D11Device) -> bool {
+    let Ok(dxgi_dev) = device.cast::<IDXGIDevice>() else {
+        return true;
+    };
+    let Ok(adap) = dxgi_dev.GetAdapter() else {
+        return true;
+    };
+    let Ok(factory) = adap.GetParent::<IDXGIFactory1>() else {
+        return true;
+    };
+    factory.IsCurrent().as_bool()
 }
 
 unsafe fn find_matching_dxgi_output(
@@ -3130,13 +3280,16 @@ unsafe fn create_segment_writer(
     let safe_out_h = (out_h & !1).max(360);
 
     let mut sw_attrs = None;
-    MFCreateAttributes(&mut sw_attrs, 4).ok()?;
+    MFCreateAttributes(&mut sw_attrs, 5).ok()?;
     let sw_attrs = sw_attrs?;
     let _ = sw_attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
     if let Some(mgr) = dev_mgr {
         let _ = sw_attrs.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, mgr);
     }
     let _ = sw_attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+    // Prevent Media Foundation MP4 Sink from sleeping 1s inside WriteSample() on audio/video
+    // bursts or GPU hiccups, which otherwise deadlocks the single-threaded capture loop.
+    let _ = sw_attrs.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1);
 
     let mut mem_stream: Option<IStream> = None;
     let mut mf_byte_stream: Option<IMFByteStream> = None;
@@ -3625,6 +3778,8 @@ fn merge_segments_pure_native(segments: &[ReplaySegment], output_path: &Path, fp
             };
 
             let mut max_video_end: i64 = 0;
+            let mut first_video_ts: Option<i64> = None;
+            let mut prev_video_end: i64 = 0;
             loop {
                 let mut flags = 0u32;
                 let mut timestamp = 0i64;
@@ -3650,9 +3805,16 @@ fn merge_segments_pure_native(segments: &[ReplaySegment], output_path: &Path, fp
                         convert_sample_length_prefix_to_annex_b(&sample);
                     }
                     let dur = sample.GetSampleDuration().unwrap_or(frame_step_hns).max(1);
-                    let _ = sample.SetSampleTime(video_time_offset + timestamp);
-                    if timestamp + dur > max_video_end {
-                        max_video_end = timestamp + dur;
+                    let norm_ts = normalize_merge_sample_time(
+                        timestamp,
+                        &mut first_video_ts,
+                        prev_video_end,
+                        frame_step_hns * 12,
+                    );
+                    let _ = sample.SetSampleTime(video_time_offset + norm_ts);
+                    prev_video_end = norm_ts + dur;
+                    if prev_video_end > max_video_end {
+                        max_video_end = prev_video_end;
                     }
                     let _ = sw.WriteSample(out_video_stream, &sample);
                 }
@@ -3660,6 +3822,14 @@ fn merge_segments_pure_native(segments: &[ReplaySegment], output_path: &Path, fp
 
             let mut max_audio_end: i64 = 0;
             if has_audio_stream {
+                let mut first_audio_ts: Option<i64> = None;
+                let mut prev_audio_end: i64 = 0;
+                // Cap per-segment audio track to never run noticeably past its paired video track.
+                let audio_seg_cap = if max_video_end > 0 {
+                    max_video_end + 500_000
+                } else {
+                    i64::MAX
+                };
                 loop {
                     let mut flags = 0u32;
                     let mut timestamp = 0i64;
@@ -3682,9 +3852,19 @@ fn merge_segments_pure_native(segments: &[ReplaySegment], output_path: &Path, fp
                     }
                     if let Some(sample) = sample_opt {
                         let dur = sample.GetSampleDuration().unwrap_or(213_333).max(1);
-                        let _ = sample.SetSampleTime(audio_time_offset + timestamp);
-                        if timestamp + dur > max_audio_end {
-                            max_audio_end = timestamp + dur;
+                        let norm_ts = normalize_merge_sample_time(
+                            timestamp,
+                            &mut first_audio_ts,
+                            prev_audio_end,
+                            1_000_000,
+                        );
+                        if norm_ts >= audio_seg_cap {
+                            break;
+                        }
+                        let _ = sample.SetSampleTime(audio_time_offset + norm_ts);
+                        prev_audio_end = norm_ts + dur;
+                        if prev_audio_end > max_audio_end {
+                            max_audio_end = prev_audio_end;
                         }
                         let _ = sw.WriteSample(out_audio_stream, &sample);
                     }
@@ -3692,11 +3872,13 @@ fn merge_segments_pure_native(segments: &[ReplaySegment], output_path: &Path, fp
             }
 
             video_time_offset += max_video_end;
-            audio_time_offset += if max_audio_end > 0 {
-                max_audio_end
-            } else {
-                max_video_end
-            };
+            let next_audio_offset = audio_time_offset
+                + if max_audio_end > 0 {
+                    max_audio_end
+                } else {
+                    max_video_end
+                };
+            audio_time_offset = next_audio_offset.min(video_time_offset + 500_000);
         }
 
         if let Some(sw) = sink_writer_opt {
@@ -3898,10 +4080,10 @@ pub fn resolve_game_name_for_exe_path(exe_path: &Path, custom_map: &str) -> Stri
     clean_exe_stem_name(&path_str)
 }
 
-/// Queries the foreground window's `(pid, exe_path)` via
-/// `GetForegroundWindow` -> `GetWindowThreadProcessId` -> `QueryFullProcessImageNameW`.
+/// Queries the foreground window's `(pid, exe_path, display_affinity)` via
+/// `GetForegroundWindow` -> `GetWindowDisplayAffinity` -> `GetWindowThreadProcessId` -> `QueryFullProcessImageNameW`.
 /// Returns `None` if the foreground window belongs to the current `NVLiteReplay` process.
-pub fn detect_foreground_process() -> Option<(u32, PathBuf)> {
+pub fn detect_foreground_window_info() -> Option<(u32, PathBuf, u32)> {
     unsafe {
         let hwnd = GetForegroundWindow();
         if hwnd.0.is_null() {
@@ -3912,6 +4094,8 @@ pub fn detect_foreground_process() -> Option<(u32, PathBuf)> {
         if pid == 0 || pid == std::process::id() {
             return None;
         }
+        let mut affinity: u32 = 0;
+        let _ = GetWindowDisplayAffinity(hwnd, &mut affinity);
         let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut buf = [0u16; 1024];
         let mut len = buf.len() as u32;
@@ -3930,9 +4114,13 @@ pub fn detect_foreground_process() -> Option<(u32, PathBuf)> {
         if path_str.trim().is_empty() {
             None
         } else {
-            Some((pid, PathBuf::from(path_str)))
+            Some((pid, PathBuf::from(path_str), affinity))
         }
     }
+}
+
+pub fn detect_foreground_process() -> Option<(u32, PathBuf)> {
+    detect_foreground_window_info().map(|(pid, path, _)| (pid, path))
 }
 
 pub fn detect_foreground_exe_path() -> Option<PathBuf> {
@@ -5122,5 +5310,226 @@ mod tests {
             });
             h.join().expect("capture helper worker thread must not panic");
         }
+    }
+
+    #[test]
+    fn audio_timeline_locked_to_video_frames_and_no_throttle_stall() {
+        // 1. Verify exact audio sample counts across 30/60/120 FPS for a 5-second segment
+        for fps in [30u32, 60, 120] {
+            let frames = fps * 5;
+            let mut audio_written = 0i64;
+            let mut max_skew_samples = 0i64;
+            for f in 0..frames {
+                let target = target_audio_samples_for_video_frames(f + 1, fps);
+                for _ in 0..4 {
+                    if target - audio_written < 960 {
+                        break;
+                    }
+                    audio_written += 960;
+                }
+                let skew = (audio_written - target).abs();
+                if skew > max_skew_samples {
+                    max_skew_samples = skew;
+                }
+            }
+            assert_eq!(audio_written, 240_000, "{fps} FPS 5s segment must emit exact 240,000 audio samples");
+            assert!(
+                max_skew_samples <= 960,
+                "{fps} FPS max A/V skew must stay <= 20ms (960 samples), got {max_skew_samples}"
+            );
+        }
+
+        // 2. Verify normalize_merge_sample_time clamps 15.85s audio jumps cleanly
+        let mut first_ts = None;
+        let t0 = normalize_merge_sample_time(0, &mut first_ts, 0, 1_000_000);
+        assert_eq!(t0, 0);
+        let t1 = normalize_merge_sample_time(213_333, &mut first_ts, 213_333, 1_000_000);
+        assert_eq!(t1, 213_333);
+        let t_jump = normalize_merge_sample_time(160_000_000, &mut first_ts, 426_666, 1_000_000);
+        assert_eq!(t_jump, 426_666, "Anomalous +15.85s gap must be clamped to prev_end");
+
+        // 3. Verify real SinkWriter with MF_SINK_WRITER_DISABLE_THROTTLING does not block across
+        // a simulated 1.5s wall-clock stall and produces matching ~2.0s video & audio durations.
+        let tmp = std::env::temp_dir().join(format!("NVLiteReplayRust_AvSync_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let _ = fs::create_dir_all(&tmp);
+        unsafe {
+            let _com = ComMfGuard::new();
+            let mut dev_opt: Option<ID3D11Device> = None;
+            let mut ctx_opt: Option<ID3D11DeviceContext> = None;
+            let levels = [D3D_FEATURE_LEVEL_11_0];
+            let _ = D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut dev_opt),
+                None,
+                Some(&mut ctx_opt),
+            );
+            let dev = dev_opt.expect("D3D11 device");
+            assert!(
+                is_dxgi_factory_current(&dev),
+                "Freshly created D3D11 device factory should report IsCurrent() == true"
+            );
+            let mut token = 0u32;
+            let mut mgr_opt: Option<IMFDXGIDeviceManager> = None;
+            let _ = MFCreateDXGIDeviceManager(&mut token, &mut mgr_opt);
+            if let Some(ref mgr) = mgr_opt {
+                let _ = mgr.ResetDevice(&dev, token);
+            }
+            let nv12_desc = D3D11_TEXTURE2D_DESC {
+                Width: 640,
+                Height: 360,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let mut nv12_tex = None;
+            dev.CreateTexture2D(&nv12_desc, None, Some(&mut nv12_tex)).unwrap();
+            let nv12_tex = nv12_tex.unwrap();
+            let nv12_buf = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, &nv12_tex, 0, false).unwrap();
+            let _ = nv12_buf.SetCurrentLength(nv12_buf.GetMaxLength().unwrap_or(640 * 360 * 3 / 2));
+
+            let mut wr = create_segment_writer(
+                mgr_opt.as_ref(),
+                640,
+                360,
+                640,
+                360,
+                60,
+                8_000_000,
+                RateControlMode::Cbr,
+                true,
+                BufferStorageMode::DiskTempBuffer,
+                &tmp,
+                VideoCodecType::HardwareH264,
+                true,
+                true,
+            )
+            .expect("segment writer with audio");
+            assert!(wr.has_audio);
+
+            let frame_dur_hns = 10_000_000 / 60i64;
+            let pcm_chunk = vec![0u8; 960 * 4];
+            let mut max_audio_write_ms = 0u128;
+
+            for f in 0..120u32 {
+                if f == 40 {
+                    // Simulate a 1.5s Alt-Tab / fullscreen stall mid-segment
+                    thread::sleep(Duration::from_millis(1500));
+                }
+                let vsample = MFCreateSample().unwrap();
+                let _ = vsample.SetSampleTime(f as i64 * frame_dur_hns);
+                let _ = vsample.SetSampleDuration(frame_dur_hns);
+                let _ = vsample.AddBuffer(&nv12_buf);
+                wr.sink_writer.WriteSample(wr.video_stream_index, &vsample).unwrap();
+
+                let target_audio = target_audio_samples_for_video_frames(f + 1, 60);
+                for _ in 0..4 {
+                    if target_audio - wr.audio_samples_written < 960 {
+                        break;
+                    }
+                    let atime = (wr.audio_samples_written * 10_000_000) / 48_000;
+                    let adur = (960i64 * 10_000_000) / 48_000;
+                    wr.audio_samples_written += 960;
+                    let abuf = MFCreateMemoryBuffer(pcm_chunk.len() as u32).unwrap();
+                    let mut p = null_mut();
+                    abuf.Lock(&mut p, None, None).unwrap();
+                    std::ptr::copy_nonoverlapping(pcm_chunk.as_ptr(), p, pcm_chunk.len());
+                    let _ = abuf.Unlock();
+                    let _ = abuf.SetCurrentLength(pcm_chunk.len() as u32);
+                    let asample = MFCreateSample().unwrap();
+                    let _ = asample.SetSampleTime(atime);
+                    let _ = asample.SetSampleDuration(adur);
+                    let _ = asample.AddBuffer(&abuf);
+                    let t_aw = Instant::now();
+                    wr.sink_writer.WriteSample(wr.audio_stream_index, &asample).unwrap();
+                    max_audio_write_ms = max_audio_write_ms.max(t_aw.elapsed().as_millis());
+                }
+            }
+            wr.sink_writer.Finalize().unwrap();
+            let path = wr.disk_path.take().unwrap();
+            drop(wr);
+
+            assert!(
+                max_audio_write_ms < 500,
+                "Audio WriteSample must never hit 1s throttling stall, max={max_audio_write_ms}ms"
+            );
+
+            // Inspect video and audio durations via IMFSourceReader
+            let url = HSTRING::from(path.to_string_lossy().as_ref());
+            let reader = MFCreateSourceReaderFromURL(&url, None).unwrap();
+            let mut max_v_hns = 0i64;
+            let mut max_a_hns = 0i64;
+            for (stream_id, out_max) in [
+                (MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32, &mut max_v_hns),
+                (MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32, &mut max_a_hns),
+            ] {
+                let _ = reader.SetStreamSelection(stream_id, true);
+                loop {
+                    let mut flags = 0u32;
+                    let mut ts = 0i64;
+                    let mut sample = None;
+                    if reader
+                        .ReadSample(stream_id, 0, None, Some(&mut flags), Some(&mut ts), Some(&mut sample))
+                        .is_err()
+                    {
+                        break;
+                    }
+                    if (flags & (MF_SOURCE_READERF_ERROR.0 as u32 | MF_SOURCE_READERF_ENDOFSTREAM.0 as u32)) != 0 {
+                        break;
+                    }
+                    if let Some(s) = sample {
+                        let d = s.GetSampleDuration().unwrap_or(0);
+                        *out_max = (*out_max).max(ts + d);
+                    }
+                }
+            }
+            let v_sec = max_v_hns as f64 / 10_000_000.0;
+            let a_sec = max_a_hns as f64 / 10_000_000.0;
+            assert!(
+                (v_sec - 2.0).abs() < 0.2 && (a_sec - 2.0).abs() < 0.25,
+                "Expected ~2.0s video and audio despite 1.5s stall, got video={v_sec:.3}s audio={a_sec:.3}s"
+            );
+            let _ = fs::remove_file(&path);
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dead_pid_temp_segment_cleanup_preserves_live_pid() {
+        let tmp = std::env::temp_dir().join(format!("NVLiteReplayRust_DeadPid_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let live_file = tmp.join(format!("seg_{}_1.mp4", std::process::id()));
+        let dead_file = tmp.join("seg_99999999_1.mp4");
+        let other_file = tmp.join("keep_me.mp4");
+        fs::write(&live_file, b"live").unwrap();
+        fs::write(&dead_file, b"dead").unwrap();
+        fs::write(&other_file, b"other").unwrap();
+
+        cleanup_dead_pid_temp_segments(&tmp);
+
+        assert!(live_file.exists(), "Live PID segment must never be deleted");
+        assert!(!dead_file.exists(), "Dead PID orphaned segment must be deleted");
+        assert!(other_file.exists(), "Non-segment file must never be deleted");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn capture_affinity_block_label_classifies_dwm_flags() {
+        assert_eq!(capture_affinity_block_label(0), None);
+        assert_eq!(capture_affinity_block_label(WDA_EXCLUDEFROMCAPTURE_FLAG), Some("Exclude"));
+        assert_eq!(capture_affinity_block_label(17), Some("Exclude"));
+        assert_eq!(capture_affinity_block_label(WDA_MONITOR_FLAG), Some("Monitor"));
     }
 }

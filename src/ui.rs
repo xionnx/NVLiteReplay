@@ -1460,6 +1460,7 @@ unsafe fn paint_ui_to_hdc(state: &mut UiState, target_hdc: HDC) {
     let cap_mode = state.engine.capture_mode_status.lock().unwrap().clone();
     let pipe_status = state.engine.video_pipeline_status.lock().unwrap().clone();
     let detail_msg = state.engine.status_message.lock().unwrap().clone();
+    let blocked_cap = state.engine.capture_blocked_app.lock().ok().and_then(|g| g.clone());
     let voice_snap = state.engine.voice.ui_snapshot();
     let buf_sec = state.engine.buffered_seconds();
     let cur_fps = state.engine.current_fps();
@@ -1575,6 +1576,8 @@ unsafe fn paint_ui_to_hdc(state: &mut UiState, target_hdc: HDC) {
     // Top-right live status dot + label (mirrors reference "● Discord linked")
     let (top_st_text, top_st_dot, top_st_fg) = if stopping {
         ("Menutup buffer...".to_string(), COL_AMBER, COL_AMBER)
+    } else if running && blocked_cap.is_some() {
+        (format!("Diblokir DWM · {}", cap_mode), COL_AMBER, COL_AMBER)
     } else if running {
         (format!("Aktif · {}", cap_mode), COL_EMERALD, COL_TEXT_SUB)
     } else {
@@ -1630,7 +1633,32 @@ unsafe fn paint_ui_to_hdc(state: &mut UiState, target_hdc: HDC) {
         if running { COL_EMERALD } else { COL_TEXT_MUTED },
     );
 
-    if !running && !state.hotkey_warning.is_empty() {
+    if running {
+        if let Some((ref app_name, aff)) = blocked_cap {
+            let tag = crate::engine::capture_affinity_block_label(aff).unwrap_or("DWM");
+            let warn = format!(
+                "⚠ {} terblokir anti-capture (Affinity={} · {})",
+                app_name, aff, tag
+            );
+            draw_text(
+                rt,
+                brush,
+                &d2d.fmt_small,
+                RectF::new(20.0, 110.0, 384.0, 16.0),
+                &truncate_tail(&warn, 64),
+                COL_AMBER,
+            );
+        } else {
+            draw_text(
+                rt,
+                brush,
+                &d2d.fmt_small,
+                RectF::new(20.0, 110.0, 384.0, 16.0),
+                &truncate_tail(&detail_msg, 64),
+                COL_TEXT_MUTED,
+            );
+        }
+    } else if !state.hotkey_warning.is_empty() {
         draw_text(
             rt,
             brush,
