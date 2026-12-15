@@ -262,6 +262,10 @@ pub struct DxgiCursorCompositor {
     pos_x: i32,
     pos_y: i32,
     seen_dxgi_mouse: bool,
+    /// Last composited cursor rectangle `(left, top, width, height)` whose clean background
+    /// pixels remain stored at `(0, 0, width, height)` in `bg_tex` for O(1) 4 KB patch restore
+    /// on mouse-only updates (eliminating full-screen 1080p/1440p VRAM copies).
+    prev_patch: Option<(u32, u32, u32, u32)>,
 }
 
 impl DxgiCursorCompositor {
@@ -317,6 +321,7 @@ impl DxgiCursorCompositor {
             pos_x: 0,
             pos_y: 0,
             seen_dxgi_mouse: false,
+            prev_patch: None,
         };
         comp.ensure_bg_patch(device, 256, 256);
         Some(comp)
@@ -324,6 +329,31 @@ impl DxgiCursorCompositor {
 
     pub fn on_duplication_reset(&mut self) {
         self.seen_dxgi_mouse = false;
+        self.prev_patch = None;
+    }
+
+    pub fn invalidate_saved_patch(&mut self) {
+        self.prev_patch = None;
+    }
+
+    /// Restores the clean desktop pixels underneath the previously drawn cursor from `bg_tex`
+    /// (typically a ~32x32 / 4 KB VRAM sub-region) so mouse-only frames avoid a full-screen copy.
+    pub unsafe fn restore_saved_patch(
+        &mut self,
+        context: &ID3D11DeviceContext,
+        dst_tex: &ID3D11Texture2D,
+    ) {
+        if let (Some((pl, pt, pw, ph)), Some(ref bg_tex)) = (self.prev_patch.take(), &self.bg_tex) {
+            let src_box = D3D11_BOX {
+                left: 0,
+                top: 0,
+                front: 0,
+                right: pw,
+                bottom: ph,
+                back: 1,
+            };
+            context.CopySubresourceRegion(dst_tex, 0, pl, pt, 0, bg_tex, 0, Some(&src_box));
+        }
     }
 
     unsafe fn ensure_bg_patch(&mut self, device: &ID3D11Device, w: u32, h: u32) -> bool {
@@ -685,6 +715,7 @@ impl DxgiCursorCompositor {
 
         context.OMSetRenderTargets(None, None);
         context.PSSetShaderResources(0, Some(&[None, None]));
+        self.prev_patch = Some((vp_l, vp_t, vw, vh));
     }
 }
 
@@ -946,5 +977,107 @@ pub fn verify_cursor_compositor() -> (bool, String) {
             if pass { "PASS" } else { "FAIL" }
         );
         (pass, summary)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_saved_patch_restore_erases_previous_cursor_without_trail() {
+        unsafe {
+            let mut dev_opt = None;
+            let mut ctx_opt = None;
+            let levels = [D3D_FEATURE_LEVEL_11_0];
+            if D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                Some(&levels),
+                D3D11_SDK_VERSION,
+                Some(&mut dev_opt),
+                None,
+                Some(&mut ctx_opt),
+            )
+            .is_err()
+            {
+                return;
+            }
+            let (Some(device), Some(context)) = (dev_opt, ctx_opt) else {
+                return;
+            };
+            let mut comp = DxgiCursorCompositor::new(&device).expect("compositor");
+            let w = 128u32;
+            let h = 128u32;
+            let mut init_bg = vec![0u8; (w * h * 4) as usize];
+            for i in 0..(w * h) as usize {
+                init_bg[i * 4] = 90;
+                init_bg[i * 4 + 1] = 70;
+                init_bg[i * 4 + 2] = 50;
+                init_bg[i * 4 + 3] = 255;
+            }
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+                ..Default::default()
+            };
+            let sdata = D3D11_SUBRESOURCE_DATA {
+                pSysMem: init_bg.as_ptr() as *const _,
+                SysMemPitch: w * 4,
+                SysMemSlicePitch: w * h * 4,
+            };
+            let mut rt_tex = None;
+            device.CreateTexture2D(&desc, Some(&sdata), Some(&mut rt_tex)).unwrap();
+            let rt_tex = rt_tex.unwrap();
+            let mut rtv = None;
+            device.CreateRenderTargetView(&rt_tex, None, Some(&mut rtv)).unwrap();
+            let rtv = rtv.unwrap();
+
+            comp.seen_dxgi_mouse = true;
+            comp.visible = true;
+            comp.pos_x = 20;
+            comp.pos_y = 20;
+            comp.norm_rgba = vec![255u8; 16 * 16 * 4];
+            comp.upload_cursor_texture(&device, &context, 16, 16, 0);
+            // Draw at (20, 20), then restore saved patch and draw at (70, 70)
+            comp.composite_onto_target(&device, &context, &rt_tex, &rtv, w, h, 0, 0, 0, 0);
+            comp.restore_saved_patch(&context, &rt_tex);
+            comp.pos_x = 70;
+            comp.pos_y = 70;
+            comp.composite_onto_target(&device, &context, &rt_tex, &rtv, w, h, 0, 0, 0, 0);
+
+            let st_desc = D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_STAGING,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                ..Default::default()
+            };
+            let mut st_tex = None;
+            device.CreateTexture2D(&st_desc, None, Some(&mut st_tex)).unwrap();
+            let st_tex = st_tex.unwrap();
+            context.CopyResource(&st_tex, &rt_tex);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            context.Map(&st_tex, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).unwrap();
+            let rp = mapped.RowPitch as usize;
+            let base = mapped.pData as *const u8;
+            let old_px = std::slice::from_raw_parts(base.add(25 * rp + 25 * 4), 4);
+            let new_px = std::slice::from_raw_parts(base.add(75 * rp + 75 * 4), 4);
+            assert_eq!((old_px[0], old_px[1], old_px[2]), (90, 70, 50), "Old cursor area must be cleanly restored");
+            assert_eq!((new_px[0], new_px[1], new_px[2]), (255, 255, 255), "New cursor area must be drawn");
+            context.Unmap(&st_tex, 0);
+        }
     }
 }

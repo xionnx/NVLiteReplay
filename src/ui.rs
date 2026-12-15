@@ -56,8 +56,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetCursorPos, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
     IsIconic, IsWindowVisible, KillTimer, LoadCursorW, LoadImageW, PostMessageW, PostQuitMessage,
     RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWL_USERDATA, HICON,
-    ICONINFO, IDC_ARROW, IDC_HAND, IDC_IBEAM, IMAGE_ICON, LR_DEFAULTCOLOR, MF_SEPARATOR,
+    ShowWindow, TrackPopupMenu, TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWL_USERDATA, HCURSOR,
+    HICON, ICONINFO, IDC_ARROW, IDC_HAND, IDC_IBEAM, IMAGE_ICON, LR_DEFAULTCOLOR, MF_SEPARATOR,
     MF_STRING, MSG, SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYSCREEN, SW_HIDE, SW_RESTORE,
     SW_SHOW, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE,
     WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK,
@@ -402,11 +402,15 @@ struct UiState {
     dpi_scale: f32,
     app_icon_big: HICON,
     app_icon_small: HICON,
+    cur_arrow: HCURSOR,
+    cur_hand: HCURSOR,
+    cur_ibeam: HCURSOR,
     d2d: D2DResources,
 
     active_tab: usize,
     hover_x: f32,
     hover_y: f32,
+    last_hover_id: u32,
     mouse_inside: bool,
     mouse_down: bool,
     dragging_slider: DragSlider,
@@ -1235,12 +1239,44 @@ unsafe fn draw_text(
     text: &str,
     col: D2D1_COLOR_F,
 ) {
-    let wide: Vec<u16> = text.encode_utf16().collect();
     brush.SetColor(&col);
+    let d2d_rect = rect.to_d2d();
+    // Fast stack buffer avoids ~60-80 heap Vec<u16> allocations per software-D2D repaint.
+    if text.len() <= 128 {
+        let mut stack_buf = [0u16; 128];
+        let mut len = 0usize;
+        for u in text.encode_utf16() {
+            if len < stack_buf.len() {
+                stack_buf[len] = u;
+                len += 1;
+            } else {
+                let wide: Vec<u16> = text.encode_utf16().collect();
+                rt.DrawText(
+                    &wide,
+                    fmt,
+                    &d2d_rect,
+                    brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    Default::default(),
+                );
+                return;
+            }
+        }
+        rt.DrawText(
+            &stack_buf[..len],
+            fmt,
+            &d2d_rect,
+            brush,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            Default::default(),
+        );
+        return;
+    }
+    let wide: Vec<u16> = text.encode_utf16().collect();
     rt.DrawText(
         &wide,
         fmt,
-        &rect.to_d2d(),
+        &d2d_rect,
         brush,
         D2D1_DRAW_TEXT_OPTIONS_CLIP,
         Default::default(),
@@ -3210,6 +3246,106 @@ fn slider_percent_from_x(slider: RectF, x: f32) -> u32 {
     slider_value_from_x(slider, x, 0, 150)
 }
 
+/// Returns a compact ID identifying which interactive UI control (if any) is under `(x, y)`
+/// so `WM_MOUSEMOVE` only triggers a software-D2D repaint when hover state actually changes.
+fn hover_hit_id(state: &UiState, x: f32, y: f32) -> u32 {
+    if let Some(kind) = state.open_dropdown {
+        let cnt = match kind {
+            DropdownKind::Monitor => state.engine.displays.lock().unwrap().len(),
+            DropdownKind::Resolution => RESOLUTIONS.len(),
+            DropdownKind::Bitrate => BITRATE_OPTIONS.len(),
+            DropdownKind::MicInput => state.engine.mic_devices.lock().unwrap().len().min(12) + 1,
+        };
+        let menu = dropdown_menu_rect(kind, cnt);
+        if menu.contains(x, y) {
+            let row = ((y - (menu.t + 4.0)) / 30.0).floor().max(0.0) as u32;
+            return 900 + row.min(cnt as u32);
+        }
+        return 0;
+    }
+
+    if R_TAB_0.contains(x, y) { return 1; }
+    if R_TAB_1.contains(x, y) { return 2; }
+    if R_TAB_2.contains(x, y) { return 3; }
+    if R_TAB_3.contains(x, y) { return 4; }
+    if R_BTN_TOGGLE.contains(x, y) { return 5; }
+    if R_BTN_SAVE.contains(x, y) { return 6; }
+    if R_BTN_FOLDER.contains(x, y) { return 7; }
+    if R_BTN_GITHUB_PAGE.contains(x, y) { return 8; }
+    if R_BTN_UPDATE_ACTION.contains(x, y) { return 9; }
+
+    match state.active_tab {
+        0 => {
+            if R_CMB_MONITOR.contains(x, y) { return 100; }
+            if R_STO_RAM.contains(x, y) { return 101; }
+            if R_STO_DISK.contains(x, y) { return 102; }
+            if R_CODEC_H264.contains(x, y) { return 103; }
+            if R_CODEC_HEVC.contains(x, y) { return 104; }
+            if R_CODEC_AV1.contains(x, y) { return 105; }
+            if R_CMB_RES.contains(x, y) { return 106; }
+            if R_CMB_BITRATE.contains(x, y) { return 107; }
+            if R_RC_VBR.contains(x, y) { return 108; }
+            if R_RC_CBR.contains(x, y) { return 109; }
+            for i in 0..FPS_OPTIONS.len() {
+                if fps_pill_rect(i).contains(x, y) { return 120 + i as u32; }
+            }
+            for i in 0..DURATIONS.len() {
+                if duration_pill_rect(i).contains(x, y) { return 130 + i as u32; }
+            }
+            0
+        }
+        1 => {
+            if R_TOG_DESKTOP.contains(x, y) { return 200; }
+            if R_SLD_DESKTOP.contains(x, y) { return 201; }
+            if R_DAUDIO_ALL.contains(x, y) { return 202; }
+            if R_DAUDIO_GAME.contains(x, y) { return 203; }
+            if R_TOG_MIC.contains(x, y) { return 204; }
+            if R_MUTE_PILL.contains(x, y) { return 205; }
+            if R_SLD_MIC.contains(x, y) { return 206; }
+            if R_CMB_MIC.contains(x, y) { return 207; }
+            0
+        }
+        2 => {
+            for i in 0..HotkeySlot::ALL.len() {
+                if hk_clear_rect(i).contains(x, y) { return 300 + i as u32; }
+                if hk_slot_rect(i).contains(x, y) { return 310 + i as u32; }
+            }
+            if R_HK_PRESET_0.contains(x, y) { return 320; }
+            if R_HK_PRESET_1.contains(x, y) { return 321; }
+            if R_HK_PRESET_2.contains(x, y) { return 322; }
+            if R_BTN_BROWSE.contains(x, y) { return 323; }
+            for i in 0..CLIP_TEMPLATE_OPTIONS.len() {
+                if clip_tpl_rect(i).contains(x, y) { return 330 + i as u32; }
+            }
+            if R_BTN_TEMP_BROWSE.contains(x, y) { return 340; }
+            if R_BTN_TEMP_RESET.contains(x, y) { return 341; }
+            if R_TOG_STARTUP.contains(x, y) { return 342; }
+            if R_TOG_TRAY.contains(x, y) { return 343; }
+            if R_TOG_BEEP.contains(x, y) { return 344; }
+            if R_TOG_FOCUS.contains(x, y) { return 345; }
+            if R_TOG_AUTO_UPDATE.contains(x, y) { return 346; }
+            0
+        }
+        _ => {
+            if R_TOG_VOICE.contains(x, y) { return 400; }
+            if R_TXT_PHRASE.contains(x, y) { return 401; }
+            if R_BTN_SAVE_PHRASE.contains(x, y) { return 402; }
+            if R_BTN_ENROLL.contains(x, y) { return 403; }
+            if R_BTN_RESET_VOICE.contains(x, y) { return 404; }
+            if R_BTN_SENS_DEC.contains(x, y) { return 405; }
+            if R_SLD_VOICE_SENS.contains(x, y) { return 406; }
+            if R_BTN_SENS_INC.contains(x, y) { return 407; }
+            for i in 0..PHRASE_PRESETS.len() {
+                if phrase_preset_rect(i).contains(x, y) { return 410 + i as u32; }
+            }
+            for i in 0..COOLDOWN_OPTIONS.len() {
+                if cd_pill_rect(i).contains(x, y) { return 420 + i as u32; }
+            }
+            0
+        }
+    }
+}
+
 enum HoverCursorKind {
     Arrow,
     Hand,
@@ -3818,6 +3954,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 let small_px = GetSystemMetrics(SM_CXSMICON).max(16);
                 let app_icon_big = load_app_icon(big_px);
                 let app_icon_small = load_app_icon(small_px);
+                let cur_arrow = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+                let cur_hand = LoadCursorW(None, IDC_HAND).unwrap_or_default();
+                let cur_ibeam = LoadCursorW(None, IDC_IBEAM).unwrap_or_default();
                 let d2d = init_d2d_resources();
                 let mut state = Box::new(UiState {
                     engine,
@@ -3825,10 +3964,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     dpi_scale,
                     app_icon_big,
                     app_icon_small,
+                    cur_arrow,
+                    cur_hand,
+                    cur_ibeam,
                     d2d,
                     active_tab: 0,
                     hover_x: -100.0,
                     hover_y: -100.0,
+                    last_hover_id: 0,
                     mouse_inside: false,
                     mouse_down: false,
                     dragging_slider: DragSlider::None,
@@ -3888,12 +4031,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         WM_SETCURSOR => {
             if !ptr.is_null() && (lparam.0 & 0xFFFF) as u32 == 1 {
                 let st = &*ptr;
-                let cid = match hover_cursor_kind(st, st.hover_x, st.hover_y) {
-                    HoverCursorKind::Hand => IDC_HAND,
-                    HoverCursorKind::Ibeam => IDC_IBEAM,
-                    HoverCursorKind::Arrow => IDC_ARROW,
+                let cur = match hover_cursor_kind(st, st.hover_x, st.hover_y) {
+                    HoverCursorKind::Hand => st.cur_hand,
+                    HoverCursorKind::Ibeam => st.cur_ibeam,
+                    HoverCursorKind::Arrow => st.cur_arrow,
                 };
-                if let Ok(cur) = LoadCursorW(None, cid) {
+                if !cur.0.is_null() {
                     SetCursor(cur);
                     return LRESULT(1);
                 }
@@ -3917,27 +4060,48 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 st.hover_x = x;
                 st.hover_y = y;
 
+                let mut need_repaint = false;
                 match st.dragging_slider {
                     DragSlider::Desktop => {
                         let mut cfg = st.engine.config.lock().unwrap();
-                        cfg.desktop_volume_percent = slider_percent_from_x(R_SLD_DESKTOP, x);
+                        let next = slider_percent_from_x(R_SLD_DESKTOP, x);
+                        if cfg.desktop_volume_percent != next {
+                            cfg.desktop_volume_percent = next;
+                            need_repaint = true;
+                        }
                     }
                     DragSlider::Mic => {
                         let mut cfg = st.engine.config.lock().unwrap();
-                        cfg.mic_volume_percent = slider_percent_from_x(R_SLD_MIC, x);
+                        let next = slider_percent_from_x(R_SLD_MIC, x);
+                        if cfg.mic_volume_percent != next {
+                            cfg.mic_volume_percent = next;
+                            need_repaint = true;
+                        }
                     }
                     DragSlider::VoiceSensitivity => {
                         let mut cfg = st.engine.config.lock().unwrap();
-                        cfg.voice_sensitivity = slider_value_from_x(
+                        let next = slider_value_from_x(
                             R_SLD_VOICE_SENS,
                             x,
                             SENS_MIN_PERCENT,
                             SENS_MAX_PERCENT,
                         );
+                        if cfg.voice_sensitivity != next {
+                            cfg.voice_sensitivity = next;
+                            need_repaint = true;
+                        }
                     }
-                    DragSlider::None => {}
+                    DragSlider::None => {
+                        let hit = hover_hit_id(st, x, y);
+                        if hit != st.last_hover_id {
+                            st.last_hover_id = hit;
+                            need_repaint = true;
+                        }
+                    }
                 }
-                let _ = InvalidateRect(hwnd, None, false);
+                if need_repaint {
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
             }
             LRESULT(0)
         }
@@ -3947,7 +4111,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 st.mouse_inside = false;
                 st.hover_x = -100.0;
                 st.hover_y = -100.0;
-                let _ = InvalidateRect(hwnd, None, false);
+                if st.last_hover_id != 0 {
+                    st.last_hover_id = 0;
+                    let _ = InvalidateRect(hwnd, None, false);
+                }
             }
             LRESULT(0)
         }

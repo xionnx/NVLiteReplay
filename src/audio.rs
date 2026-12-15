@@ -28,7 +28,8 @@ use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
     GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
 
-const FIFO_CAPACITY: usize = 192_000; // 96,000 stereo frames = 2.0 sec @ 48 kHz
+const FIFO_CAPACITY: usize = 262_144; // 131,072 stereo frames = 2.73 sec @ 48 kHz (power-of-2 for branchless bitmask wrap)
+const FIFO_MASK: usize = FIFO_CAPACITY - 1;
 const WAVE_FORMAT_PCM_TAG: u16 = 1;
 const WAVE_FORMAT_IEEE_FLOAT_TAG: u16 = 3;
 const WAVE_FORMAT_EXTENSIBLE_TAG: u16 = 0xFFFE;
@@ -559,11 +560,8 @@ impl WasapiStream {
         self.last_right = 0.0;
 
         if self.fifo_count > 1200 * 2 {
-            let mut drop_count = self.fifo_count - (1200 * 2);
-            if drop_count % 2 != 0 {
-                drop_count -= 1;
-            }
-            self.fifo_read = (self.fifo_read + drop_count) % FIFO_CAPACITY;
+            let drop_count = (self.fifo_count - (1200 * 2)) & !1;
+            self.fifo_read = (self.fifo_read + drop_count) & FIFO_MASK;
             self.fifo_count -= drop_count;
         }
 
@@ -717,11 +715,8 @@ impl WasapiStream {
 
         // Trim any stale excess FIFO on hot-swap while keeping up to ~25ms for clickless transition.
         if self.fifo_count > 1200 * 2 {
-            let mut drop_count = self.fifo_count - (1200 * 2);
-            if drop_count % 2 != 0 {
-                drop_count -= 1;
-            }
-            self.fifo_read = (self.fifo_read + drop_count) % FIFO_CAPACITY;
+            let drop_count = (self.fifo_count - (1200 * 2)) & !1;
+            self.fifo_read = (self.fifo_read + drop_count) & FIFO_MASK;
             self.fifo_count -= drop_count;
         }
 
@@ -854,41 +849,124 @@ impl WasapiStream {
     }
 
     #[inline]
+    fn push_voice_tap_mono(&mut self, mono_in: f32) {
+        self.voice_accum += mono_in;
+        self.voice_sub_idx += 1;
+        if self.voice_sub_idx == 3 {
+            if self.voice_tap_16k.len() < 32_000 {
+                self.voice_tap_16k.push(self.voice_accum * (1.0 / 3.0));
+            }
+            self.voice_accum = 0.0;
+            self.voice_sub_idx = 0;
+        }
+    }
+
+    /// Bulk-writes `frames` silent stereo frames (0.0) into the ring buffer using contiguous
+    /// `slice::fill(0.0)` chunks instead of per-sample loops.
+    fn push_silence_frames(&mut self, frames: usize) {
+        if frames == 0 {
+            return;
+        }
+        if self.voice_tap_enabled {
+            let total_sub = self.voice_sub_idx as usize + frames;
+            let emit = total_sub / 3;
+            self.voice_sub_idx = (total_sub % 3) as u8;
+            if emit > 0 {
+                let cap_left = 32_000usize.saturating_sub(self.voice_tap_16k.len());
+                let to_push = emit.min(cap_left);
+                if to_push > 0 {
+                    self.voice_tap_16k.push(self.voice_accum * (1.0 / 3.0));
+                    if to_push > 1 {
+                        self.voice_tap_16k.resize(self.voice_tap_16k.len() + to_push - 1, 0.0);
+                    }
+                }
+                self.voice_accum = 0.0;
+            }
+        }
+
+        let mut floats = frames * 2;
+        if floats >= FIFO_CAPACITY {
+            self.fifo.fill(0.0);
+            self.fifo_read = 0;
+            self.fifo_write = 0;
+            self.fifo_count = FIFO_CAPACITY;
+            return;
+        }
+        if self.fifo_count + floats > FIFO_CAPACITY {
+            let overflow = self.fifo_count + floats - FIFO_CAPACITY;
+            self.fifo_read = (self.fifo_read + overflow) & FIFO_MASK;
+            self.fifo_count -= overflow;
+        }
+        let first = floats.min(FIFO_CAPACITY - self.fifo_write);
+        self.fifo[self.fifo_write..self.fifo_write + first].fill(0.0);
+        floats -= first;
+        if floats > 0 {
+            self.fifo[..floats].fill(0.0);
+            self.fifo_write = floats;
+        } else {
+            self.fifo_write = (self.fifo_write + first) & FIFO_MASK;
+        }
+        self.fifo_count += frames * 2;
+    }
+
+    /// Bulk-copies an interleaved 48 kHz f32 stereo slice directly into the power-of-2 ring buffer
+    /// using at most two contiguous `memcpy` (`copy_from_slice`) operations.
+    fn push_stereo_f32_slice(&mut self, src: &[f32]) {
+        if src.len() < 2 {
+            return;
+        }
+        let usable = src.len() & !1;
+        let src = &src[..usable];
+
+        if self.voice_tap_enabled {
+            for pair in src.chunks_exact(2) {
+                self.push_voice_tap_mono((pair[0] + pair[1]) * 0.5);
+            }
+        }
+
+        let src = if src.len() >= FIFO_CAPACITY {
+            &src[src.len() - FIFO_CAPACITY..]
+        } else {
+            src
+        };
+        let n = src.len();
+        if self.fifo_count + n > FIFO_CAPACITY {
+            let overflow = self.fifo_count + n - FIFO_CAPACITY;
+            self.fifo_read = (self.fifo_read + overflow) & FIFO_MASK;
+            self.fifo_count -= overflow;
+        }
+        let first = n.min(FIFO_CAPACITY - self.fifo_write);
+        self.fifo[self.fifo_write..self.fifo_write + first].copy_from_slice(&src[..first]);
+        let rem = n - first;
+        if rem > 0 {
+            self.fifo[..rem].copy_from_slice(&src[first..]);
+            self.fifo_write = rem;
+        } else {
+            self.fifo_write = (self.fifo_write + first) & FIFO_MASK;
+        }
+        self.fifo_count += n;
+    }
+
+    #[inline]
     fn push_stereo_sample(&mut self, left: f32, right: f32, repeat: usize) {
+        if repeat > 1 && left == 0.0 && right == 0.0 {
+            self.push_silence_frames(repeat);
+            return;
+        }
         if self.voice_tap_enabled {
             let mono_in = (left + right) * 0.5;
-            if repeat == 1 {
-                self.voice_accum += mono_in;
-                self.voice_sub_idx += 1;
-                if self.voice_sub_idx == 3 {
-                    if self.voice_tap_16k.len() < 32_000 {
-                        self.voice_tap_16k.push(self.voice_accum * (1.0 / 3.0));
-                    }
-                    self.voice_accum = 0.0;
-                    self.voice_sub_idx = 0;
-                }
-            } else {
-                for _ in 0..repeat {
-                    self.voice_accum += mono_in;
-                    self.voice_sub_idx += 1;
-                    if self.voice_sub_idx == 3 {
-                        if self.voice_tap_16k.len() < 32_000 {
-                            self.voice_tap_16k.push(self.voice_accum * (1.0 / 3.0));
-                        }
-                        self.voice_accum = 0.0;
-                        self.voice_sub_idx = 0;
-                    }
-                }
+            for _ in 0..repeat {
+                self.push_voice_tap_mono(mono_in);
             }
         }
         for _ in 0..repeat {
             if self.fifo_count + 2 > FIFO_CAPACITY {
-                self.fifo_read = (self.fifo_read + 2) % FIFO_CAPACITY;
+                self.fifo_read = (self.fifo_read + 2) & FIFO_MASK;
                 self.fifo_count -= 2;
             }
             self.fifo[self.fifo_write] = left;
-            self.fifo[(self.fifo_write + 1) % FIFO_CAPACITY] = right;
-            self.fifo_write = (self.fifo_write + 2) % FIFO_CAPACITY;
+            self.fifo[self.fifo_write + 1] = right;
+            self.fifo_write = (self.fifo_write + 2) & FIFO_MASK;
             self.fifo_count += 2;
         }
     }
@@ -945,19 +1023,19 @@ impl WasapiStream {
         if !self.initialized {
             return;
         }
-        let Some(capture) = self.capture_client.clone() else {
+        // Temporarily move out `capture_client` to avoid COM AddRef/Release atomic ops every frame.
+        let Some(capture) = self.capture_client.take() else {
             return;
         };
 
+        let mut invalidated = false;
         unsafe {
             loop {
                 let packet_len = match capture.GetNextPacketSize() {
                     Ok(len) => len,
                     Err(_) => {
-                        drop(capture);
-                        self.release_clients();
-                        self.device_invalidated = true;
-                        return;
+                        invalidated = true;
+                        break;
                     }
                 };
                 if packet_len == 0 {
@@ -971,14 +1049,12 @@ impl WasapiStream {
                     .GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
                     .is_err()
                 {
-                    drop(capture);
-                    self.release_clients();
-                    self.device_invalidated = true;
-                    return;
+                    invalidated = true;
+                    break;
                 }
 
                 if num_frames > 0 && self.fifo_count == 0 {
-                    self.push_stereo_sample(0.0, 0.0, 1440);
+                    self.push_silence_frames(1440);
                 }
 
                 let is_silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || data_ptr.is_null();
@@ -986,9 +1062,18 @@ impl WasapiStream {
 
                 if self.sample_rate == 48_000 {
                     if is_silent {
-                        self.push_stereo_sample(0.0, 0.0, frames);
+                        self.push_silence_frames(frames);
                         self.last_left = 0.0;
                         self.last_right = 0.0;
+                    } else if self.is_float
+                        && self.bits_per_sample == 32
+                        && self.channels == 2
+                        && self.block_align == 8
+                        && (data_ptr as usize) % std::mem::align_of::<f32>() == 0
+                    {
+                        // Fast bulk path for standard Windows WASAPI shared-mode 48 kHz f32 stereo.
+                        let slice = std::slice::from_raw_parts(data_ptr as *const f32, frames * 2);
+                        self.push_stereo_f32_slice(slice);
                     } else {
                         for i in 0..frames {
                             let (l, r) = self.read_stereo_frame(data_ptr, i);
@@ -997,7 +1082,7 @@ impl WasapiStream {
                     }
                 } else if self.sample_rate == 192_000 {
                     if is_silent {
-                        self.push_stereo_sample(0.0, 0.0, frames / 4);
+                        self.push_silence_frames(frames / 4);
                         self.last_left = 0.0;
                         self.last_right = 0.0;
                     } else {
@@ -1017,7 +1102,7 @@ impl WasapiStream {
                     }
                 } else if self.sample_rate == 96_000 {
                     if is_silent {
-                        self.push_stereo_sample(0.0, 0.0, frames / 2);
+                        self.push_silence_frames(frames / 2);
                     } else {
                         let mut i = 0;
                         while i + 1 < frames {
@@ -1051,6 +1136,16 @@ impl WasapiStream {
                 let _ = capture.ReleaseBuffer(num_frames);
             }
         }
+
+        if invalidated {
+            drop(capture);
+            unsafe {
+                self.release_clients();
+            }
+            self.device_invalidated = true;
+        } else {
+            self.capture_client = Some(capture);
+        }
     }
 
     pub fn mix_from_fifo(&mut self, mix_buffer: &mut [f32], stereo_frames: usize, gain: f32) {
@@ -1061,21 +1156,34 @@ impl WasapiStream {
         let floats_needed = (stereo_frames * 2).min(mix_buffer.len());
         let floats_avail = floats_needed.min(self.fifo_count);
 
-        for out in mix_buffer.iter_mut().take(floats_avail) {
-            let sample = self.fifo[self.fifo_read];
-            self.fifo_read = (self.fifo_read + 1) % FIFO_CAPACITY;
+        if floats_avail > 0 {
             if gain > 0.0001 {
-                *out += sample * gain;
+                // Split ring read into at most 2 contiguous slices so LLVM auto-vectorizes SIMD FMA.
+                let first = floats_avail.min(FIFO_CAPACITY - self.fifo_read);
+                let src1 = &self.fifo[self.fifo_read..self.fifo_read + first];
+                for (out, &s) in mix_buffer[..first].iter_mut().zip(src1.iter()) {
+                    *out += s * gain;
+                }
+                let rem = floats_avail - first;
+                if rem > 0 {
+                    let src2 = &self.fifo[..rem];
+                    for (out, &s) in mix_buffer[first..floats_avail].iter_mut().zip(src2.iter()) {
+                        *out += s * gain;
+                    }
+                    self.fifo_read = rem;
+                } else {
+                    self.fifo_read = (self.fifo_read + first) & FIFO_MASK;
+                }
+            } else {
+                // Muted / zero-gain stream: advance FIFO read pointer in O(1).
+                self.fifo_read = (self.fifo_read + floats_avail) & FIFO_MASK;
             }
+            self.fifo_count -= floats_avail;
         }
-        self.fifo_count -= floats_avail;
 
         if self.fifo_count > 4800 * 2 {
-            let mut drop_count = self.fifo_count - (1920 * 2);
-            if drop_count % 2 != 0 {
-                drop_count -= 1;
-            }
-            self.fifo_read = (self.fifo_read + drop_count) % FIFO_CAPACITY;
+            let drop_count = (self.fifo_count - (1920 * 2)) & !1;
+            self.fifo_read = (self.fifo_read + drop_count) & FIFO_MASK;
             self.fifo_count -= drop_count;
         }
     }
@@ -1145,5 +1253,43 @@ mod tests {
                 CoUninitialize();
             }
         }
+    }
+
+    #[test]
+    fn fifo_power_of_two_wrap_bulk_and_muted_mix() {
+        let mut s = WasapiStream::new();
+        s.initialized = true;
+        s.set_voice_tap_enabled(true);
+
+        // Position write/read cursor near the end of FIFO_CAPACITY to exercise wrap-around.
+        s.fifo_read = FIFO_CAPACITY - 10;
+        s.fifo_write = FIFO_CAPACITY - 10;
+        s.fifo_count = 0;
+
+        let input: Vec<f32> = (0..24).map(|i| (i as f32) * 0.025).collect(); // 12 stereo frames -> 4 voice samples
+        s.push_stereo_f32_slice(&input);
+        assert_eq!(s.fifo_count, 24);
+        assert_eq!(s.fifo_write, 14);
+
+        let mut tap = Vec::new();
+        s.drain_voice_tap_16k(&mut tap);
+        assert_eq!(tap.len(), 4);
+
+        let mut mix = vec![0.0f32; 24];
+        s.mix_from_fifo(&mut mix, 12, 0.5);
+        for (i, (&got, &orig)) in mix.iter().zip(input.iter()).enumerate() {
+            assert!((got - orig * 0.5).abs() < 1e-6, "mismatch at {}: {} vs {}", i, got, orig * 0.5);
+        }
+        assert_eq!(s.fifo_count, 0);
+
+        // Silence bulk write + O(1) muted mix skip across wrap boundary
+        s.fifo_read = FIFO_CAPACITY - 6;
+        s.fifo_write = FIFO_CAPACITY - 6;
+        s.push_silence_frames(10);
+        assert_eq!(s.fifo_count, 20);
+        let mut mix2 = vec![1.0f32; 20];
+        s.mix_from_fifo(&mut mix2, 10, 0.0);
+        assert_eq!(s.fifo_count, 0);
+        assert!(mix2.iter().all(|&v| (v - 1.0).abs() < 1e-6));
     }
 }

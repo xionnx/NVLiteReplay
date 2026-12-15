@@ -1,6 +1,7 @@
 use std::f32::consts::PI;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -27,7 +28,11 @@ pub struct VoiceTemplate {
 
 struct MfccFrontend {
     hamming: [f32; FRAME_LEN],
-    mel_bins: [usize; NUM_MEL_FILTERS + 2],
+    bit_rev: [u16; FFT_SIZE],
+    twiddle_re: [f32; FFT_SIZE - 1],
+    twiddle_im: [f32; FFT_SIZE - 1],
+    mel_weights: Vec<(usize, f32)>,
+    mel_ranges: [(usize, usize); NUM_MEL_FILTERS],
     dct_matrix: [[f32; NUM_MEL_FILTERS]; NUM_CEPSTRAL],
 }
 
@@ -36,6 +41,35 @@ impl MfccFrontend {
         let mut hamming = [0.0f32; FRAME_LEN];
         for (n, w) in hamming.iter_mut().enumerate() {
             *w = 0.54 - 0.46 * (2.0 * PI * n as f32 / (FRAME_LEN - 1) as f32).cos();
+        }
+
+        // Precompute 512-point bit-reversal permutation table once (zero bit-twiddling per frame).
+        let mut bit_rev = [0u16; FFT_SIZE];
+        let mut j = 0usize;
+        for i in 1..FFT_SIZE {
+            let mut bit = FFT_SIZE >> 1;
+            while (j & bit) != 0 {
+                j ^= bit;
+                bit >>= 1;
+            }
+            j ^= bit;
+            bit_rev[i] = j as u16;
+        }
+
+        // Precompute exact stage twiddle factors (cos/sin) once (zero trig calls per frame).
+        let mut twiddle_re = [0.0f32; FFT_SIZE - 1];
+        let mut twiddle_im = [0.0f32; FFT_SIZE - 1];
+        let mut len = 2usize;
+        while len <= FFT_SIZE {
+            let half = len >> 1;
+            let base = half - 1;
+            let step = -2.0 * PI / (len as f32);
+            for k in 0..half {
+                let ang = step * (k as f32);
+                twiddle_re[base + k] = ang.cos();
+                twiddle_im[base + k] = ang.sin();
+            }
+            len <<= 1;
         }
 
         let hz_to_mel = |hz: f32| 2595.0 * (1.0 + hz / 700.0).log10();
@@ -51,6 +85,37 @@ impl MfccFrontend {
             *bin = k.min(FFT_SIZE / 2);
         }
 
+        // Precompute sparse Mel triangular filterbank weights once (zero divisions per frame).
+        let mut mel_weights = Vec::with_capacity(512);
+        let mut mel_ranges = [(0usize, 0usize); NUM_MEL_FILTERS];
+        for m in 0..NUM_MEL_FILTERS {
+            let start_idx = mel_weights.len();
+            let left = mel_bins[m];
+            let center = mel_bins[m + 1];
+            let right = mel_bins[m + 2];
+            if center > left {
+                let inv_up = 1.0 / ((center - left) as f32);
+                for k in left..center {
+                    let w = (k - left) as f32 * inv_up;
+                    if w > 0.0 {
+                        mel_weights.push((k, w));
+                    }
+                }
+            }
+            if right > center {
+                let inv_dn = 1.0 / ((right - center) as f32);
+                for k in center..=right {
+                    let w = (right - k) as f32 * inv_dn;
+                    if w > 0.0 {
+                        mel_weights.push((k, w));
+                    }
+                }
+            } else if center <= FFT_SIZE / 2 {
+                mel_weights.push((center, 1.0));
+            }
+            mel_ranges[m] = (start_idx, mel_weights.len());
+        }
+
         let mut dct_matrix = [[0.0f32; NUM_MEL_FILTERS]; NUM_CEPSTRAL];
         let scale = (2.0 / NUM_MEL_FILTERS as f32).sqrt();
         for (k, row) in dct_matrix.iter_mut().enumerate() {
@@ -62,8 +127,53 @@ impl MfccFrontend {
 
         Self {
             hamming,
-            mel_bins,
+            bit_rev,
+            twiddle_re,
+            twiddle_im,
+            mel_weights,
+            mel_ranges,
             dct_matrix,
+        }
+    }
+
+    #[inline]
+    fn fft_radix2_512(&self, re: &mut [f32; FFT_SIZE], im: &mut [f32; FFT_SIZE]) {
+        for i in 1..FFT_SIZE {
+            let j = self.bit_rev[i] as usize;
+            if i < j {
+                re.swap(i, j);
+                im.swap(i, j);
+            }
+        }
+
+        let mut len = 2usize;
+        while len <= FFT_SIZE {
+            let half = len >> 1;
+            let tw_base = half - 1;
+            let tw_r = &self.twiddle_re[tw_base..tw_base + half];
+            let tw_i = &self.twiddle_im[tw_base..tw_base + half];
+            let mut i = 0;
+            while i < FFT_SIZE {
+                for k in 0..half {
+                    let w_r = tw_r[k];
+                    let w_i = tw_i[k];
+                    let idx0 = i + k;
+                    let idx1 = idx0 + half;
+                    let u_r = re[idx0];
+                    let u_i = im[idx0];
+                    let r1 = re[idx1];
+                    let i1 = im[idx1];
+                    let v_r = r1 * w_r - i1 * w_i;
+                    let v_i = r1 * w_i + i1 * w_r;
+
+                    re[idx0] = u_r + v_r;
+                    im[idx0] = u_i + v_i;
+                    re[idx1] = u_r - v_r;
+                    im[idx1] = u_i - v_i;
+                }
+                i += len;
+            }
+            len <<= 1;
         }
     }
 
@@ -84,46 +194,38 @@ impl MfccFrontend {
         let mut im = [0.0f32; FFT_SIZE];
         let mut pow_spec = [0.0f32; FFT_SIZE / 2 + 1];
         let mut mel_energies = [0.0f32; NUM_MEL_FILTERS];
+        let inv_fft = 1.0 / (FFT_SIZE as f32);
 
         let mut start = 0usize;
         while start + FRAME_LEN <= pre.len() {
-            re.fill(0.0);
-            im.fill(0.0);
+            let win = &pre[start..start + FRAME_LEN];
             for i in 0..FRAME_LEN {
-                re[i] = pre[start + i] * self.hamming[i];
+                re[i] = win[i] * self.hamming[i];
             }
+            re[FRAME_LEN..].fill(0.0);
+            im.fill(0.0);
 
-            fft_radix2_512(&mut re, &mut im);
+            self.fft_radix2_512(&mut re, &mut im);
 
             for k in 0..=(FFT_SIZE / 2) {
-                pow_spec[k] = (re[k] * re[k] + im[k] * im[k]) / (FFT_SIZE as f32);
+                pow_spec[k] = (re[k] * re[k] + im[k] * im[k]) * inv_fft;
             }
 
             for m in 0..NUM_MEL_FILTERS {
-                let left = self.mel_bins[m];
-                let center = self.mel_bins[m + 1];
-                let right = self.mel_bins[m + 2];
-                let mut e = 1e-9f32;
-                if center > left {
-                    for k in left..center {
-                        e += pow_spec[k] * ((k - left) as f32 / (center - left) as f32);
-                    }
+                let (s, e) = self.mel_ranges[m];
+                let mut energy = 1e-9f32;
+                for &(bin, w) in &self.mel_weights[s..e] {
+                    energy += pow_spec[bin] * w;
                 }
-                if right > center {
-                    for k in center..=right {
-                        e += pow_spec[k] * ((right - k) as f32 / (right - center) as f32);
-                    }
-                } else if center <= FFT_SIZE / 2 {
-                    e += pow_spec[center];
-                }
-                mel_energies[m] = e.ln();
+                mel_energies[m] = energy.ln();
             }
 
             let mut c = [0.0f32; NUM_CEPSTRAL];
             for k in 0..NUM_CEPSTRAL {
+                let row = &self.dct_matrix[k];
                 let mut sum = 0.0f32;
                 for m in 0..NUM_MEL_FILTERS {
-                    sum += self.dct_matrix[k][m] * mel_energies[m];
+                    sum += row[m] * mel_energies[m];
                 }
                 c[k] = sum;
             }
@@ -137,6 +239,7 @@ impl MfccFrontend {
         }
 
         // Cepstral Mean & Variance Normalization (CMVN) for microphone / gain invariance
+        let inv_t = 1.0 / (t_len as f32);
         let mut mean = [0.0f32; NUM_CEPSTRAL];
         for c in &raw_ceps {
             for k in 0..NUM_CEPSTRAL {
@@ -144,7 +247,7 @@ impl MfccFrontend {
             }
         }
         for m in &mut mean {
-            *m /= t_len as f32;
+            *m *= inv_t;
         }
 
         let mut var = [0.0f32; NUM_CEPSTRAL];
@@ -154,14 +257,14 @@ impl MfccFrontend {
                 var[k] += d * d;
             }
         }
-        let mut std_dev = [1.0f32; NUM_CEPSTRAL];
+        let mut inv_std = [1.0f32; NUM_CEPSTRAL];
         for k in 0..NUM_CEPSTRAL {
-            std_dev[k] = (var[k] / t_len as f32).sqrt().max(0.05);
+            inv_std[k] = 1.0 / (var[k] * inv_t).sqrt().max(0.05);
         }
 
         for c in &mut raw_ceps {
             for k in 0..NUM_CEPSTRAL {
-                c[k] = (c[k] - mean[k]) / std_dev[k];
+                c[k] = (c[k] - mean[k]) * inv_std[k];
             }
         }
 
@@ -182,61 +285,77 @@ impl MfccFrontend {
 }
 
 #[inline]
-fn fft_radix2_512(re: &mut [f32; FFT_SIZE], im: &mut [f32; FFT_SIZE]) {
-    let n = FFT_SIZE;
-    let mut j = 0usize;
-    for i in 1..n {
-        let mut bit = n >> 1;
-        while (j & bit) != 0 {
-            j ^= bit;
-            bit >>= 1;
-        }
-        j ^= bit;
-        if i < j {
-            re.swap(i, j);
-            im.swap(i, j);
-        }
-    }
-
-    let mut len = 2usize;
-    while len <= n {
-        let half = len >> 1;
-        let ang = -2.0 * PI / (len as f32);
-        let wlen_r = ang.cos();
-        let wlen_i = ang.sin();
-        let mut i = 0;
-        while i < n {
-            let mut w_r = 1.0f32;
-            let mut w_i = 0.0f32;
-            for k in 0..half {
-                let u_r = re[i + k];
-                let u_i = im[i + k];
-                let v_r = re[i + k + half] * w_r - im[i + k + half] * w_i;
-                let v_i = re[i + k + half] * w_i + im[i + k + half] * w_r;
-
-                re[i + k] = u_r + v_r;
-                im[i + k] = u_i + v_i;
-                re[i + k + half] = u_r - v_r;
-                im[i + k + half] = u_i - v_i;
-
-                let next_wr = w_r * wlen_r - w_i * wlen_i;
-                w_i = w_r * wlen_i + w_i * wlen_r;
-                w_r = next_wr;
-            }
-            i += len;
-        }
-        len <<= 1;
-    }
-}
-
-#[inline]
-fn frame_distance_mse(a: &[f32; FEAT_DIM], b: &[f32; FEAT_DIM]) -> f32 {
+fn frame_distance_sq_sum(a: &[f32; FEAT_DIM], b: &[f32; FEAT_DIM]) -> f32 {
     let mut sum = 0.0f32;
     for k in 0..FEAT_DIM {
         let d = a[k] - b[k];
         sum += d * d;
     }
-    sum / (FEAT_DIM as f32)
+    sum
+}
+
+/// Core Sakoe-Chiba Banded DTW runner operating on caller-provided row buffers (stack or heap)
+/// with band-only clearing, hoisted `1/FEAT_DIM` division, and early-exit pruning.
+#[inline]
+fn dtw_banded_core<'a>(
+    a: &[[f32; FEAT_DIM]],
+    b: &[[f32; FEAT_DIM]],
+    mut prev: &'a mut [f32],
+    mut curr: &'a mut [f32],
+) -> f32 {
+    let m = a.len();
+    let n = b.len();
+    let max_len = m.max(n) as f32;
+    let band = ((max_len * 0.28).ceil() as usize).max(12);
+    let inf = 1e9f32;
+    let denom = (FEAT_DIM as f32) * ((m + n) as f32 * 0.5);
+    let max_useful_cost = 1.85 * denom;
+
+    prev[..=n].fill(inf);
+    curr[..=n].fill(inf);
+    prev[0] = 0.0;
+
+    // Tracks the range written into `prev` on the previous row (which becomes `curr` after swap)
+    // so each iteration clears only the narrow Sakoe-Chiba band instead of the full row.
+    let mut prev_dirty_start = 0usize;
+    let mut prev_dirty_end = 0usize;
+
+    for i in 1..=m {
+        let mapped_j = (i * n) / m;
+        let j_start = mapped_j.saturating_sub(band).max(1);
+        let j_end = (mapped_j + band).min(n);
+        let ai = &a[i - 1];
+
+        let mut row_min = inf;
+        for j in j_start..=j_end {
+            let cost = frame_distance_sq_sum(ai, &b[j - 1]);
+            let diag = prev[j - 1];
+            let up = prev[j] * 1.12;
+            let left = curr[j - 1] * 1.12;
+            let val = cost + diag.min(up).min(left);
+            curr[j] = val;
+            if val < row_min {
+                row_min = val;
+            }
+        }
+        if row_min >= max_useful_cost {
+            return 0.0;
+        }
+        // O(1) slice-reference swap (zero buffer copy).
+        std::mem::swap(&mut prev, &mut curr);
+        // Clear what was previously `prev` (now `curr`) over its exact dirty range.
+        curr[prev_dirty_start..=prev_dirty_end].fill(inf);
+        prev_dirty_start = j_start;
+        prev_dirty_end = j_end;
+    }
+
+    let total_cost = prev[n];
+    if total_cost >= inf * 0.5 {
+        return 0.0;
+    }
+    let avg_mse = total_cost / denom;
+    // Calibrated mapping: avg_mse 0.0 => 100%, 0.55 => ~70%, 1.85 => 0%
+    (1.0 - (avg_mse / 1.85)).clamp(0.0, 1.0) * 100.0
 }
 
 /// Sakoe-Chiba Banded Dynamic Time Warping distance mapped to 0.0..100.0% similarity score.
@@ -254,35 +373,17 @@ pub fn dtw_similarity_percent(a: &[[f32; FEAT_DIM]], b: &[[f32; FEAT_DIM]]) -> f
         return 0.0;
     }
 
-    let band = ((max_len * 0.28).ceil() as usize).max(12);
-    let inf = 1e9f32;
-    let mut prev = vec![inf; n + 1];
-    let mut curr = vec![inf; n + 1];
-    prev[0] = 0.0;
-
-    for i in 1..=m {
-        curr.fill(inf);
-        let mapped_j = (i * n) / m;
-        let j_start = mapped_j.saturating_sub(band).max(1);
-        let j_end = (mapped_j + band).min(n);
-
-        for j in j_start..=j_end {
-            let cost = frame_distance_mse(&a[i - 1], &b[j - 1]);
-            let diag = prev[j - 1];
-            let up = prev[j] * 1.12;
-            let left = curr[j - 1] * 1.12;
-            curr[j] = cost + diag.min(up).min(left);
-        }
-        std::mem::swap(&mut prev, &mut curr);
+    // Stack-allocated fast path (zero heap allocation) for all standard utterances up to ~3.2s.
+    const STACK_MAX_N: usize = 320;
+    if n <= STACK_MAX_N {
+        let mut prev = [0.0f32; STACK_MAX_N + 1];
+        let mut curr = [0.0f32; STACK_MAX_N + 1];
+        dtw_banded_core(a, b, &mut prev, &mut curr)
+    } else {
+        let mut prev = vec![0.0f32; n + 1];
+        let mut curr = vec![0.0f32; n + 1];
+        dtw_banded_core(a, b, &mut prev, &mut curr)
     }
-
-    let total_cost = prev[n];
-    if total_cost >= inf * 0.5 {
-        return 0.0;
-    }
-    let avg_mse = total_cost / ((m + n) as f32 * 0.5);
-    // Calibrated mapping: avg_mse 0.0 => 100%, 0.55 => ~70%, 1.85 => 0%
-    (1.0 - (avg_mse / 1.85)).clamp(0.0, 1.0) * 100.0
 }
 
 #[derive(Clone, Debug)]
@@ -310,7 +411,10 @@ struct VoiceInner {
 
     // Streaming VAD buffers @ 16kHz mono
     pending_samples: Vec<f32>,
-    pre_roll: Vec<f32>,
+    // Fixed circular ring buffer for 150ms pre-roll (eliminates 9.6 KB memmove every 10ms)
+    pre_roll_buf: Box<[f32; PRE_ROLL_SAMPLES]>,
+    pre_roll_write: usize,
+    pre_roll_len: usize,
     utterance: Vec<f32>,
     noise_rms: f32,
     speech_streak: u32,
@@ -318,8 +422,47 @@ struct VoiceInner {
     last_trigger_at: Option<Instant>,
 }
 
+impl VoiceInner {
+    #[inline]
+    fn clear_pre_roll(&mut self) {
+        self.pre_roll_write = 0;
+        self.pre_roll_len = 0;
+    }
+
+    #[inline]
+    fn push_pre_roll_hop(&mut self, hop: &[f32]) {
+        // PRE_ROLL_SAMPLES (2400) is an exact multiple of HOP_LEN (160) -> single contiguous copy!
+        let end = self.pre_roll_write + hop.len();
+        if end <= PRE_ROLL_SAMPLES {
+            self.pre_roll_buf[self.pre_roll_write..end].copy_from_slice(hop);
+            self.pre_roll_write = if end == PRE_ROLL_SAMPLES { 0 } else { end };
+        } else {
+            let first = PRE_ROLL_SAMPLES - self.pre_roll_write;
+            self.pre_roll_buf[self.pre_roll_write..].copy_from_slice(&hop[..first]);
+            let rem = hop.len() - first;
+            self.pre_roll_buf[..rem].copy_from_slice(&hop[first..]);
+            self.pre_roll_write = rem;
+        }
+        self.pre_roll_len = (self.pre_roll_len + hop.len()).min(PRE_ROLL_SAMPLES);
+    }
+
+    #[inline]
+    fn copy_pre_roll_into(&self, dst: &mut Vec<f32>) {
+        if self.pre_roll_len == 0 {
+            return;
+        }
+        if self.pre_roll_len < PRE_ROLL_SAMPLES {
+            dst.extend_from_slice(&self.pre_roll_buf[..self.pre_roll_len]);
+        } else {
+            dst.extend_from_slice(&self.pre_roll_buf[self.pre_roll_write..]);
+            dst.extend_from_slice(&self.pre_roll_buf[..self.pre_roll_write]);
+        }
+    }
+}
+
 pub struct VoiceRecognizer {
     frontend: MfccFrontend,
+    enrolling_flag: AtomicBool,
     inner: Mutex<VoiceInner>,
 }
 
@@ -335,7 +478,9 @@ impl VoiceRecognizer {
             last_status: "Siap — rekam 2-3 contoh suara frasa Anda.".to_string(),
             last_confidence: 0.0,
             pending_samples: Vec::with_capacity(2048),
-            pre_roll: Vec::with_capacity(PRE_ROLL_SAMPLES),
+            pre_roll_buf: Box::new([0.0f32; PRE_ROLL_SAMPLES]),
+            pre_roll_write: 0,
+            pre_roll_len: 0,
             utterance: Vec::with_capacity(MAX_UTTERANCE_SAMPLES),
             noise_rms: 0.004,
             speech_streak: 0,
@@ -357,6 +502,7 @@ impl VoiceRecognizer {
         }
         Arc::new(Self {
             frontend: MfccFrontend::new(),
+            enrolling_flag: AtomicBool::new(false),
             inner: Mutex::new(inner),
         })
     }
@@ -378,8 +524,10 @@ impl VoiceRecognizer {
         save_voice_file(&g.phrase_label, &g.templates);
     }
 
+    /// Lock-free enrollment check (avoids mutex contention on the 60/120 FPS capture thread).
+    #[inline]
     pub fn is_enrolling(&self) -> bool {
-        self.inner.lock().unwrap().is_enrolling
+        self.enrolling_flag.load(Ordering::Acquire)
     }
 
     pub fn ui_snapshot(&self) -> VoiceUiSnapshot {
@@ -416,12 +564,13 @@ impl VoiceRecognizer {
             }
             g.phrase_label = phrase.to_string();
             g.is_enrolling = true;
+            self.enrolling_flag.store(true, Ordering::Release);
             g.enroll_deadline = Some(Instant::now() + Duration::from_secs(5));
             g.is_speaking = false;
             g.speech_streak = 0;
             g.silence_streak = 0;
             g.utterance.clear();
-            g.pre_roll.clear();
+            g.clear_pre_roll();
             g.last_status = format!("Bicara sekarang: \"{}\"...", g.phrase_label);
         }
 
@@ -444,6 +593,7 @@ impl VoiceRecognizer {
                 if !mic.initialize_with_device(false, dev_id_owned.as_deref()) {
                     let mut g = rec_clone.inner.lock().unwrap();
                     g.is_enrolling = false;
+                    rec_clone.enrolling_flag.store(false, Ordering::Release);
                     g.last_status = "Gagal mengakses mikrofon Windows (cek izin Mic).".to_string();
                     drop(g);
                     drop(mic);
@@ -459,8 +609,7 @@ impl VoiceRecognizer {
                     if !mono_16k.is_empty() {
                         rec_clone.process_16k_chunk(&mono_16k, 65, 8, false);
                     }
-                    let done = !rec_clone.inner.lock().unwrap().is_enrolling;
-                    if done {
+                    if !rec_clone.is_enrolling() {
                         break;
                     }
                     std::thread::sleep(Duration::from_millis(15));
@@ -469,6 +618,7 @@ impl VoiceRecognizer {
                     let mut g = rec_clone.inner.lock().unwrap();
                     if g.is_enrolling {
                         g.is_enrolling = false;
+                        rec_clone.enrolling_flag.store(false, Ordering::Release);
                         g.is_speaking = false;
                         g.mic_level = 0.0;
                         if g.utterance.len() >= MIN_UTTERANCE_SAMPLES {
@@ -493,6 +643,7 @@ impl VoiceRecognizer {
         let dur_s = samples.len() as f32 / (VOICE_SAMPLE_RATE as f32);
         let mut g = self.inner.lock().unwrap();
         g.is_enrolling = false;
+        self.enrolling_flag.store(false, Ordering::Release);
         g.is_speaking = false;
         if feats.len() < 12 {
             g.last_status = "Contoh suara terlalu pendek — coba ucapkan penuh.".to_string();
@@ -534,6 +685,7 @@ impl VoiceRecognizer {
                 if let Some(dl) = g.enroll_deadline {
                     if Instant::now() > dl && !g.is_speaking {
                         g.is_enrolling = false;
+                        self.enrolling_flag.store(false, Ordering::Release);
                         g.last_status = "Timeout — silakan klik Rekam & langsung ucapkan frasa.".to_string();
                         return false;
                     }
@@ -547,14 +699,15 @@ impl VoiceRecognizer {
             let inner = &mut *g;
             inner.pending_samples.extend_from_slice(samples_16k);
 
-            let mut hop = [0.0f32; HOP_LEN];
-            while inner.pending_samples.len() >= HOP_LEN {
-                hop.copy_from_slice(&inner.pending_samples[..HOP_LEN]);
+            // Process hops in-place via offset cursor and drain ONCE at the end (eliminates O(N^2) Vec shifts).
+            let mut offset = 0usize;
+            let total_pending = inner.pending_samples.len();
+            while offset + HOP_LEN <= total_pending {
                 let mut sum_sq = 0.0f32;
-                for &s in &hop {
+                for &s in &inner.pending_samples[offset..offset + HOP_LEN] {
                     sum_sq += s * s;
                 }
-                let rms = (sum_sq / (HOP_LEN as f32)).sqrt();
+                let rms = (sum_sq * (1.0 / HOP_LEN as f32)).sqrt();
                 let visual_lvl = (rms * 7.5).clamp(0.0, 1.0);
                 inner.mic_level = inner.mic_level * 0.65 + visual_lvl * 0.35;
 
@@ -569,21 +722,23 @@ impl VoiceRecognizer {
                         inner.speech_streak = 0;
                     }
 
-                    // Maintain 150ms pre-roll ring so initial consonants aren't chopped
-                    inner.pre_roll.extend_from_slice(&hop);
-                    if inner.pre_roll.len() > PRE_ROLL_SAMPLES {
-                        let excess = inner.pre_roll.len() - PRE_ROLL_SAMPLES;
-                        inner.pre_roll.drain(..excess);
-                    }
+                    // Circular 150ms pre-roll ring (zero memmove)
+                    let mut hop_copy = [0.0f32; HOP_LEN];
+                    hop_copy.copy_from_slice(&inner.pending_samples[offset..offset + HOP_LEN]);
+                    inner.push_pre_roll_hop(&hop_copy);
 
                     if inner.speech_streak >= 3 {
                         inner.is_speaking = true;
                         inner.silence_streak = 0;
                         inner.utterance.clear();
-                        inner.utterance.extend_from_slice(&inner.pre_roll);
+                        let mut utt = std::mem::take(&mut inner.utterance);
+                        inner.copy_pre_roll_into(&mut utt);
+                        inner.utterance = utt;
                     }
                 } else {
-                    inner.utterance.extend_from_slice(&hop);
+                    inner
+                        .utterance
+                        .extend_from_slice(&inner.pending_samples[offset..offset + HOP_LEN]);
                     if rms < offset_thresh {
                         inner.silence_streak += 1;
                     } else {
@@ -602,16 +757,20 @@ impl VoiceRecognizer {
                         inner.is_speaking = false;
                         inner.speech_streak = 0;
                         inner.silence_streak = 0;
-                        inner.pre_roll.clear();
+                        inner.clear_pre_roll();
 
+                        offset += HOP_LEN;
                         if utt.len() >= MIN_UTTERANCE_SAMPLES {
                             completed_utterance = Some((utt, enrolling));
-                            inner.pending_samples.drain(..HOP_LEN);
                             break;
                         }
+                        continue;
                     }
                 }
-                inner.pending_samples.drain(..HOP_LEN);
+                offset += HOP_LEN;
+            }
+            if offset > 0 {
+                inner.pending_samples.drain(..offset);
             }
         }
 

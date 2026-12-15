@@ -1,6 +1,6 @@
 [package]
 name = "nv_lite_replay_rust_voice_recog"
-version = "1.0.11"
+version = "1.1.0"
 edition = "2021"
 description = "Universal ultra-low resource Instant Replay in pure Rust with Pure-Rust MFCC+DTW Custom Voice Recognition"
 license = "MIT"
@@ -56,8 +56,8 @@ features = [
 ]
 
 [profile.release]
-opt-level = "s"
-lto = true
+opt-level = 3
+lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true

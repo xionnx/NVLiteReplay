@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::mem::ManuallyDrop;
 use std::os::windows::ffi::OsStrExt;
@@ -626,6 +627,25 @@ impl Drop for GdiFallbackState {
     }
 }
 
+#[derive(Default)]
+struct ForegroundGameCache {
+    last_hwnd: isize,
+    last_pid: u32,
+    last_affinity: u32,
+    last_map_hash: u64,
+    last_name: String,
+    exe_product_cache: HashMap<PathBuf, Option<String>>,
+}
+
+fn fnv1a_hash_str(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in s.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
 pub struct ReplayEngine {
     pub config: Mutex<ReplayConfig>,
     pub voice: Arc<VoiceRecognizer>,
@@ -642,6 +662,7 @@ pub struct ReplayEngine {
     pub last_saved_file: Mutex<String>,
     pub last_foreground_game: Mutex<String>,
     pub capture_blocked_app: Mutex<Option<(String, u32)>>,
+    fg_cache: Mutex<ForegroundGameCache>,
 
     segments: Mutex<Vec<ReplaySegment>>,
     is_running: AtomicBool,
@@ -679,6 +700,7 @@ impl ReplayEngine {
             last_saved_file: Mutex::new(String::new()),
             last_foreground_game: Mutex::new(initial_game),
             capture_blocked_app: Mutex::new(None),
+            fg_cache: Mutex::new(ForegroundGameCache::default()),
             segments: Mutex::new(Vec::new()),
             is_running: AtomicBool::new(false),
             is_stopping: AtomicBool::new(false),
@@ -695,34 +717,92 @@ impl ReplayEngine {
         engine
     }
 
-    pub fn refresh_foreground_game(&self, custom_map: &str) -> String {
-        if let Some((_pid, exe_path, affinity)) = detect_foreground_window_info() {
-            let name = resolve_game_name_for_exe_path(&exe_path, custom_map);
-            let new_blocked = if capture_affinity_block_label(affinity).is_some() {
-                let label = if name.is_empty() {
-                    "Aplikasi".to_string()
-                } else {
-                    name.clone()
-                };
-                Some((label, affinity))
+    fn update_capture_blocked_state(&self, name: &str, affinity: u32) {
+        let new_blocked = if capture_affinity_block_label(affinity).is_some() {
+            let label = if name.is_empty() {
+                "Aplikasi".to_string()
             } else {
-                None
+                name.to_string()
             };
-            let mut changed = false;
-            if let Ok(mut guard) = self.capture_blocked_app.lock() {
-                if *guard != new_blocked {
-                    *guard = new_blocked;
-                    changed = true;
+            Some((label, affinity))
+        } else {
+            None
+        };
+        let mut changed = false;
+        if let Ok(mut guard) = self.capture_blocked_app.lock() {
+            if *guard != new_blocked {
+                *guard = new_blocked;
+                changed = true;
+            }
+        }
+        if changed {
+            self.notify_ui_status();
+        }
+    }
+
+    pub fn refresh_foreground_game(&self, custom_map: &str) -> String {
+        let map_hash = fnv1a_hash_str(custom_map);
+        if let Some((hwnd_raw, pid, affinity)) = detect_foreground_hwnd_pid_affinity() {
+            // Fast path: same foreground window & PID & map -> zero OpenProcess / zero disk PE read!
+            if let Ok(mut cache) = self.fg_cache.lock() {
+                if cache.last_hwnd == hwnd_raw
+                    && cache.last_pid == pid
+                    && cache.last_map_hash == map_hash
+                    && !cache.last_name.is_empty()
+                {
+                    let cached_name = cache.last_name.clone();
+                    let affinity_changed = cache.last_affinity != affinity;
+                    cache.last_affinity = affinity;
+                    drop(cache);
+                    if affinity_changed {
+                        self.update_capture_blocked_state(&cached_name, affinity);
+                    }
+                    return cached_name;
                 }
             }
-            if changed {
-                self.notify_ui_status();
-            }
-            if !name.is_empty() {
-                if let Ok(mut guard) = self.last_foreground_game.lock() {
-                    *guard = name.clone();
+
+            if let Some(exe_path) = query_process_exe_path(pid) {
+                let path_str = exe_path.to_string_lossy();
+                let name = if let Some(mapped) = lookup_custom_game_name(custom_map, &path_str) {
+                    mapped
+                } else {
+                    let cached_prod = self
+                        .fg_cache
+                        .lock()
+                        .ok()
+                        .and_then(|c| c.exe_product_cache.get(&exe_path).cloned());
+                    let prod = match cached_prod {
+                        Some(p) => p,
+                        None => {
+                            let queried = query_exe_version_product_name(&exe_path);
+                            if let Ok(mut cache) = self.fg_cache.lock() {
+                                if cache.exe_product_cache.len() >= 64 {
+                                    cache.exe_product_cache.clear();
+                                }
+                                cache.exe_product_cache.insert(exe_path.clone(), queried.clone());
+                            }
+                            queried
+                        }
+                    };
+                    prod.unwrap_or_else(|| clean_exe_stem_name(&path_str))
+                };
+
+                self.update_capture_blocked_state(&name, affinity);
+                if !name.is_empty() {
+                    if let Ok(mut cache) = self.fg_cache.lock() {
+                        cache.last_hwnd = hwnd_raw;
+                        cache.last_pid = pid;
+                        cache.last_affinity = affinity;
+                        cache.last_map_hash = map_hash;
+                        cache.last_name = name.clone();
+                    }
+                    if let Ok(mut guard) = self.last_foreground_game.lock() {
+                        if *guard != name {
+                            *guard = name.clone();
+                        }
+                    }
+                    return name;
                 }
-                return name;
             }
         }
         self.last_foreground_game
@@ -1181,12 +1261,6 @@ impl ReplayEngine {
             if ok {
                 if let Ok(meta) = fs::metadata(&output_path) {
                     if meta.len() > 0 {
-                        if cfg.play_sound_on_save {
-                            unsafe {
-                                let _ = Beep(880, 90);
-                                let _ = Beep(1175, 120);
-                            }
-                        }
                         let size_mb = meta.len() as f64 / (1024.0 * 1024.0);
                         engine.raise_status(format!(
                             "Tersimpan: {} ({:.2} MB, {} ms)",
@@ -1194,6 +1268,14 @@ impl ReplayEngine {
                         ));
                         engine.notify_saved(output_path.to_string_lossy().into_owned());
                         engine.is_saving.store(false, Ordering::Release);
+                        // Play confirmation tone AFTER notifying UI & releasing `is_saving`
+                        // so the 210 ms synchronous Beep never delays status feedback or next save.
+                        if cfg.play_sound_on_save {
+                            unsafe {
+                                let _ = Beep(880, 90);
+                                let _ = Beep(1175, 120);
+                            }
+                        }
                         return;
                     }
                 }
@@ -1274,12 +1356,18 @@ impl ReplayEngine {
                     let mut stat = STATSTG::default();
                     if stream.Stat(&mut stat, STATFLAG_NONAME).is_ok() && stat.cbSize > 0 {
                         let size = stat.cbSize as usize;
-                        let mut data = vec![0u8; size];
+                        // Avoid zero-filling multi-megabyte buffer before `IStream::Read` overwrites it.
+                        let mut data: Vec<u8> = Vec::with_capacity(size);
                         let _ = stream.Seek(0, STREAM_SEEK_SET, None);
                         let mut bytes_read = 0u32;
-                        let _ = stream.Read(data.as_mut_ptr() as *mut _, size as u32, Some(&mut bytes_read));
-                        data.truncate(bytes_read as usize);
-                        if !data.is_empty() {
+                        let read_res = stream.Read(
+                            data.as_mut_ptr() as *mut _,
+                            size as u32,
+                            Some(&mut bytes_read),
+                        );
+                        let valid_len = (bytes_read as usize).min(size);
+                        if read_res.is_ok() && valid_len > 0 {
+                            data.set_len(valid_len);
                             seg.size_bytes = data.len() as u64;
                             seg.ram_data = Some(Arc::from(data.into_boxed_slice()));
                         }
@@ -1324,12 +1412,11 @@ impl ReplayEngine {
                 } else {
                     let pos = segs.partition_point(|s| s.seq_id < seg.seq_id);
                     segs.insert(pos, seg);
-                    while segs.len() > 1 {
-                        let total: f64 = segs.iter().map(|s| s.duration_seconds).sum();
-                        if total <= max_dur {
-                            break;
-                        }
-                        evicted_segs.push(segs.remove(0));
+                    let mut total: f64 = segs.iter().map(|s| s.duration_seconds).sum();
+                    while segs.len() > 1 && total > max_dur {
+                        let ev = segs.remove(0);
+                        total -= ev.duration_seconds;
+                        evicted_segs.push(ev);
                     }
                 }
             }
@@ -1575,30 +1662,10 @@ impl ReplayEngine {
             };
 
             let mut staging_tex: Option<ID3D11Texture2D> = None;
-            let _ = device.CreateTexture2D(&tex_desc, None, Some(&mut staging_tex));
             let mut staging_w = cap_width;
             let mut staging_h = cap_height;
             let mut need_ring_clear = false;
-
-            if let Some(ref mut wgc) = wgc_cap {
-                for _ in 0..12 {
-                    if wgc.acquire_latest_frame(
-                        &device,
-                        &context,
-                        &mut staging_tex,
-                        &mut staging_w,
-                        &mut staging_h,
-                        &tex_desc,
-                        cap_width,
-                        cap_height,
-                        &mut need_ring_clear,
-                    ) {
-                        wgc_has_frame = true;
-                        break;
-                    }
-                    thread::sleep(Duration::from_millis(15));
-                }
-            }
+            let mut direct_comp_active = false;
 
             let safe_out_w = (out_width & !1).max(640);
             let safe_out_h = (out_height & !1).max(360);
@@ -1744,6 +1811,8 @@ impl ReplayEngine {
             }
 
             if !use_nv12 {
+                // Allocate staging copy target for 4-slot BGRA ring fallback path.
+                let _ = device.CreateTexture2D(&tex_desc, None, Some(&mut staging_tex));
                 // Fallback path: 4-slot BGRA ring + Media Foundation ARGB32 input (still BT.709 + ICodecAPI tuned).
                 gpu_tex_ring.reserve(RING_SLOTS);
                 gpu_rtv_ring.reserve(RING_SLOTS);
@@ -1799,6 +1868,28 @@ impl ReplayEngine {
 
             let mut cursor_comp = crate::cursor::DxgiCursorCompositor::new(&device);
             let _keep_nv12_ring = nv12_tex_ring;
+
+            if let Some(ref mut wgc) = wgc_cap {
+                for _ in 0..12 {
+                    if let Some(was_direct) = wgc.acquire_latest_frame(
+                        &device,
+                        &context,
+                        if use_nv12 { comp_bgra_tex.as_ref() } else { None },
+                        &mut staging_tex,
+                        &mut staging_w,
+                        &mut staging_h,
+                        &tex_desc,
+                        cap_width,
+                        cap_height,
+                        &mut need_ring_clear,
+                    ) {
+                        wgc_has_frame = true;
+                        direct_comp_active = was_direct;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(15));
+                }
+            }
 
             let standby_slot: Arc<Mutex<(bool, Option<ActiveSegmentWriter>)>> =
                 Arc::new(Mutex::new((false, None)));
@@ -1866,8 +1957,8 @@ impl ReplayEngine {
 
             const AUDIO_CHUNK_FRAMES: usize = 960;
             const AUDIO_CHUNK_FLOATS: usize = AUDIO_CHUNK_FRAMES * 2;
+            const AUDIO_CHUNK_BYTES: usize = AUDIO_CHUNK_FLOATS * 2;
             let mut mixed_floats = vec![0.0f32; AUDIO_CHUNK_FLOATS];
-            let mut mixed_bytes = vec![0u8; AUDIO_CHUNK_FLOATS * 2];
             let mut voice_mono_buf: Vec<f32> = Vec::with_capacity(2048);
             let mut last_game_audio_check = Instant::now();
             let mut last_mic_retry = Instant::now() - Duration::from_secs(10);
@@ -1941,6 +2032,7 @@ impl ReplayEngine {
                 let mut captured_via_gpu = false;
                 let mut composite_dxgi_cursor = false;
                 let mut gpu_screen_updated = false;
+                let mut direct_comp_updated = false;
                 let mut dupl_mouse_updated = false;
 
                 if desk_dupl.is_none() && wgc_cap.is_none() {
@@ -2055,37 +2147,68 @@ impl ReplayEngine {
                                             need_size_check = false;
                                             let mut dupl_desc = D3D11_TEXTURE2D_DESC::default();
                                             dupl_tex.GetDesc(&mut dupl_desc);
-                                            if dupl_desc.Width > 0
-                                                && dupl_desc.Height > 0
-                                                && (dupl_desc.Width != staging_w
-                                                    || dupl_desc.Height != staging_h)
-                                            {
+                                            if dupl_desc.Width > 0 && dupl_desc.Height > 0 {
+                                                let prev_w = staging_w;
+                                                let prev_h = staging_h;
                                                 staging_w = dupl_desc.Width;
                                                 staging_h = dupl_desc.Height;
+                                                if use_nv12
+                                                    && staging_w == cap_width
+                                                    && staging_h == cap_height
+                                                {
+                                                    // Native-size NV12 path copies directly into comp_bgra_tex;
+                                                    // release any unused letterbox staging texture to save VRAM.
+                                                    staging_tex = None;
+                                                    need_ring_clear = false;
+                                                } else if staging_tex.is_none()
+                                                    || staging_w != prev_w
+                                                    || staging_h != prev_h
+                                                {
+                                                    let mut new_desc = tex_desc;
+                                                    new_desc.Width = staging_w;
+                                                    new_desc.Height = staging_h;
+                                                    staging_tex = None;
+                                                    let _ = device.CreateTexture2D(
+                                                        &new_desc,
+                                                        None,
+                                                        Some(&mut staging_tex),
+                                                    );
+                                                    need_ring_clear =
+                                                        staging_w != cap_width || staging_h != cap_height;
+                                                }
+                                            }
+                                        }
+                                        if use_nv12
+                                            && staging_w == cap_width
+                                            && staging_h == cap_height
+                                        {
+                                            if let Some(ref ctex) = comp_bgra_tex {
+                                                context.CopyResource(ctex, &dupl_tex);
+                                                gpu_screen_updated = true;
+                                                direct_comp_updated = true;
+                                                direct_comp_active = true;
+                                            }
+                                        } else {
+                                            if staging_tex.is_none() {
                                                 let mut new_desc = tex_desc;
                                                 new_desc.Width = staging_w;
                                                 new_desc.Height = staging_h;
-                                                staging_tex = None;
                                                 let _ = device.CreateTexture2D(
                                                     &new_desc,
                                                     None,
                                                     Some(&mut staging_tex),
                                                 );
-                                                need_ring_clear =
-                                                    staging_w != cap_width || staging_h != cap_height;
                                             }
-                                        }
-                                        if let Some(ref stex) = staging_tex {
-                                            context.CopyResource(stex, &dupl_tex);
-                                            gpu_screen_updated = true;
+                                            if let Some(ref stex) = staging_tex {
+                                                context.CopyResource(stex, &dupl_tex);
+                                                gpu_screen_updated = true;
+                                                direct_comp_active = false;
+                                            }
                                         }
                                     }
                                 }
                             }
                             let _ = dupl.ReleaseFrame();
-                            if gpu_screen_updated || dupl_mouse_updated {
-                                context.Flush();
-                            }
                             captured_via_gpu = true;
                             composite_dxgi_cursor = true;
                         }
@@ -2128,9 +2251,10 @@ impl ReplayEngine {
                             break;
                         }
                     }
-                    if wgc.acquire_latest_frame(
+                    if let Some(was_direct) = wgc.acquire_latest_frame(
                         &device,
                         &context,
+                        if use_nv12 { comp_bgra_tex.as_ref() } else { None },
                         &mut staging_tex,
                         &mut staging_w,
                         &mut staging_h,
@@ -2140,6 +2264,8 @@ impl ReplayEngine {
                         &mut need_ring_clear,
                     ) {
                         gpu_screen_updated = true;
+                        direct_comp_updated = was_direct;
+                        direct_comp_active = was_direct;
                         wgc_has_frame = true;
                         wgc_polls_without_frame = 0;
                     } else if !wgc_has_frame {
@@ -2183,89 +2309,140 @@ impl ReplayEngine {
                     };
 
                     if captured_via_gpu {
-                        let is_letterboxed = staging_w != cap_width || staging_h != cap_height;
-                        if need_ring_clear || is_letterboxed {
-                            let full_clear = need_ring_clear;
-                            need_ring_clear = false;
-                            let clear_black = [0.0f32, 0.0, 0.0, 1.0];
-                            if use_nv12 || !full_clear {
-                                context.ClearRenderTargetView(dst_bgra_rtv, &clear_black);
-                            } else {
-                                for rtv in &gpu_rtv_ring {
-                                    context.ClearRenderTargetView(rtv, &clear_black);
+                        if direct_comp_updated && use_nv12 {
+                            // Single-copy fast path: `comp_bgra_tex` already holds the fresh native frame.
+                            if let Some(ref mut comp) = cursor_comp {
+                                comp.invalidate_saved_patch();
+                                if composite_dxgi_cursor {
+                                    comp.composite_onto_target(
+                                        &device,
+                                        &context,
+                                        dst_bgra_tex,
+                                        dst_bgra_rtv,
+                                        cap_width,
+                                        cap_height,
+                                        cap_left,
+                                        cap_top,
+                                        0,
+                                        0,
+                                    );
+                                }
+                            }
+                        } else if direct_comp_active
+                            && use_nv12
+                            && !need_ring_clear
+                            && staging_w == cap_width
+                            && staging_h == cap_height
+                        {
+                            // Mouse-only update on static native screen: restore ~32x32 (4 KB)
+                            // saved background patch instead of an 8+ MB full-screen VRAM copy.
+                            if composite_dxgi_cursor {
+                                if let Some(ref mut comp) = cursor_comp {
+                                    comp.restore_saved_patch(&context, dst_bgra_tex);
+                                    comp.composite_onto_target(
+                                        &device,
+                                        &context,
+                                        dst_bgra_tex,
+                                        dst_bgra_rtv,
+                                        cap_width,
+                                        cap_height,
+                                        cap_left,
+                                        cap_top,
+                                        0,
+                                        0,
+                                    );
+                                }
+                            }
+                        } else {
+                            let is_letterboxed = staging_w != cap_width || staging_h != cap_height;
+                            if need_ring_clear || is_letterboxed {
+                                let full_clear = need_ring_clear;
+                                need_ring_clear = false;
+                                let clear_black = [0.0f32, 0.0, 0.0, 1.0];
+                                if use_nv12 || !full_clear {
+                                    context.ClearRenderTargetView(dst_bgra_rtv, &clear_black);
+                                } else {
+                                    for rtv in &gpu_rtv_ring {
+                                        context.ClearRenderTargetView(rtv, &clear_black);
+                                    }
+                                }
+                            }
+
+                            let mut cursor_off_x = 0i32;
+                            let mut cursor_off_y = 0i32;
+                            let mut copied_frame = false;
+                            if let Some(ref stex) = staging_tex {
+                                copied_frame = true;
+                                if staging_w == cap_width && staging_h == cap_height {
+                                    context.CopyResource(dst_bgra_tex, stex);
+                                } else {
+                                    let copy_w = staging_w.min(cap_width);
+                                    let copy_h = staging_h.min(cap_height);
+                                    let src_x = if staging_w > cap_width {
+                                        (staging_w - cap_width) / 2
+                                    } else {
+                                        0
+                                    };
+                                    let src_y = if staging_h > cap_height {
+                                        (staging_h - cap_height) / 2
+                                    } else {
+                                        0
+                                    };
+                                    let dst_x = if cap_width > staging_w {
+                                        (cap_width - staging_w) / 2
+                                    } else {
+                                        0
+                                    };
+                                    let dst_y = if cap_height > staging_h {
+                                        (cap_height - staging_h) / 2
+                                    } else {
+                                        0
+                                    };
+                                    cursor_off_x = dst_x as i32 - src_x as i32;
+                                    cursor_off_y = dst_y as i32 - src_y as i32;
+                                    let src_box = D3D11_BOX {
+                                        left: src_x,
+                                        top: src_y,
+                                        front: 0,
+                                        right: src_x + copy_w,
+                                        bottom: src_y + copy_h,
+                                        back: 1,
+                                    };
+                                    context.CopySubresourceRegion(
+                                        dst_bgra_tex,
+                                        0,
+                                        dst_x,
+                                        dst_y,
+                                        0,
+                                        stex,
+                                        0,
+                                        Some(&src_box),
+                                    );
+                                }
+                            }
+                            if copied_frame && composite_dxgi_cursor {
+                                if let Some(ref mut comp) = cursor_comp {
+                                    comp.invalidate_saved_patch();
+                                    comp.composite_onto_target(
+                                        &device,
+                                        &context,
+                                        dst_bgra_tex,
+                                        dst_bgra_rtv,
+                                        cap_width,
+                                        cap_height,
+                                        cap_left,
+                                        cap_top,
+                                        cursor_off_x,
+                                        cursor_off_y,
+                                    );
                                 }
                             }
                         }
-
-                        let mut cursor_off_x = 0i32;
-                        let mut cursor_off_y = 0i32;
-                        let mut copied_frame = false;
-                        if let Some(ref stex) = staging_tex {
-                            copied_frame = true;
-                            if staging_w == cap_width && staging_h == cap_height {
-                                context.CopyResource(dst_bgra_tex, stex);
-                            } else {
-                                let copy_w = staging_w.min(cap_width);
-                                let copy_h = staging_h.min(cap_height);
-                                let src_x = if staging_w > cap_width {
-                                    (staging_w - cap_width) / 2
-                                } else {
-                                    0
-                                };
-                                let src_y = if staging_h > cap_height {
-                                    (staging_h - cap_height) / 2
-                                } else {
-                                    0
-                                };
-                                let dst_x = if cap_width > staging_w {
-                                    (cap_width - staging_w) / 2
-                                } else {
-                                    0
-                                };
-                                let dst_y = if cap_height > staging_h {
-                                    (cap_height - staging_h) / 2
-                                } else {
-                                    0
-                                };
-                                cursor_off_x = dst_x as i32 - src_x as i32;
-                                cursor_off_y = dst_y as i32 - src_y as i32;
-                                let src_box = D3D11_BOX {
-                                    left: src_x,
-                                    top: src_y,
-                                    front: 0,
-                                    right: src_x + copy_w,
-                                    bottom: src_y + copy_h,
-                                    back: 1,
-                                };
-                                context.CopySubresourceRegion(
-                                    dst_bgra_tex,
-                                    0,
-                                    dst_x,
-                                    dst_y,
-                                    0,
-                                    stex,
-                                    0,
-                                    Some(&src_box),
-                                );
-                            }
-                        }
-                        if copied_frame && composite_dxgi_cursor {
-                            if let Some(ref mut comp) = cursor_comp {
-                                comp.composite_onto_target(
-                                    &device,
-                                    &context,
-                                    dst_bgra_tex,
-                                    dst_bgra_rtv,
-                                    cap_width,
-                                    cap_height,
-                                    cap_left,
-                                    cap_top,
-                                    cursor_off_x,
-                                    cursor_off_y,
-                                );
-                            }
-                        }
                     } else {
+                        direct_comp_active = false;
+                        if let Some(ref mut comp) = cursor_comp {
+                            comp.invalidate_saved_patch();
+                        }
                         gdi_state.ensure_init(cap_width, cap_height);
                         if !gdi_state.dib_bits.is_null() {
                             let _ = BitBlt(
@@ -2328,13 +2505,23 @@ impl ReplayEngine {
                     aw.write_errors = aw.write_errors.saturating_add(1);
                 }
 
-                // 3. Drain & Write Audio Chunks + Voice Recognition Tap (with zero-poll endpoint hot-swap)
-                let (live_voice_enabled, live_voice_sens, live_voice_cd) = {
+                // 3. Drain & Write Audio Chunks + Voice Recognition Tap (single config lock/frame)
+                let (live_voice_enabled, live_voice_sens, live_voice_cd, desk_gain, mic_gain) = {
                     let live_cfg = engine.config.lock().unwrap();
                     (
                         live_cfg.voice_trigger_enabled,
                         live_cfg.voice_sensitivity,
                         live_cfg.voice_cooldown_seconds,
+                        if live_cfg.record_desktop_audio {
+                            live_cfg.desktop_volume_percent as f32 / 100.0
+                        } else {
+                            0.0
+                        },
+                        if live_cfg.record_microphone && !live_cfg.mic_muted {
+                            live_cfg.mic_volume_percent as f32 / 100.0
+                        } else {
+                            0.0
+                        },
                     )
                 };
                 let voice_enrolling = engine.voice.is_enrolling();
@@ -2399,21 +2586,9 @@ impl ReplayEngine {
                         mic_audio.drain_packets();
                     }
 
-                    let (desk_gain, mic_gain) = {
-                        let live_cfg = engine.config.lock().unwrap();
-                        (
-                            if live_cfg.record_desktop_audio {
-                                live_cfg.desktop_volume_percent as f32 / 100.0
-                            } else {
-                                0.0
-                            },
-                            if live_cfg.record_microphone && !live_cfg.mic_muted {
-                                live_cfg.mic_volume_percent as f32 / 100.0
-                            } else {
-                                0.0
-                            },
-                        )
-                    };
+                    let desk_active_gain = desktop_audio.is_available() && desk_gain > 0.0001;
+                    let mic_active_gain = mic_audio.is_available() && mic_gain > 0.0001;
+                    let all_silent = !desk_active_gain && !mic_active_gain;
 
                     // Lock audio sample timeline strictly to the segment's encoded video timeline
                     // (`aw.frames_written + 1`) so audio and video can NEVER skew apart across
@@ -2428,39 +2603,46 @@ impl ReplayEngine {
                             break;
                         }
 
-                        mixed_floats.fill(0.0);
-                        if desktop_audio.is_available() {
-                            desktop_audio.mix_from_fifo(
-                                &mut mixed_floats,
-                                AUDIO_CHUNK_FRAMES,
-                                desk_gain,
-                            );
-                        }
-                        if mic_audio.is_available() {
-                            mic_audio.mix_from_fifo(&mut mixed_floats, AUDIO_CHUNK_FRAMES, mic_gain);
-                        }
-
-                        for (idx, &f) in mixed_floats.iter().enumerate() {
-                            let s16 = (f.clamp(-1.0, 1.0) * 32767.0) as i16;
-                            let bytes = s16.to_le_bytes();
-                            mixed_bytes[idx * 2] = bytes[0];
-                            mixed_bytes[idx * 2 + 1] = bytes[1];
+                        if all_silent {
+                            if desktop_audio.is_available() {
+                                desktop_audio.mix_from_fifo(&mut mixed_floats, AUDIO_CHUNK_FRAMES, 0.0);
+                            }
+                            if mic_audio.is_available() {
+                                mic_audio.mix_from_fifo(&mut mixed_floats, AUDIO_CHUNK_FRAMES, 0.0);
+                            }
+                        } else {
+                            mixed_floats.fill(0.0);
+                            if desktop_audio.is_available() {
+                                desktop_audio.mix_from_fifo(
+                                    &mut mixed_floats,
+                                    AUDIO_CHUNK_FRAMES,
+                                    desk_gain,
+                                );
+                            }
+                            if mic_audio.is_available() {
+                                mic_audio.mix_from_fifo(&mut mixed_floats, AUDIO_CHUNK_FRAMES, mic_gain);
+                            }
                         }
 
                         let atime = (aw.audio_samples_written * 10_000_000) / 48_000;
                         let adur = (AUDIO_CHUNK_FRAMES as i64 * 10_000_000) / 48_000;
                         aw.audio_samples_written += AUDIO_CHUNK_FRAMES as i64;
 
-                        if let Ok(abuf) = MFCreateMemoryBuffer(mixed_bytes.len() as u32) {
+                        if let Ok(abuf) = MFCreateMemoryBuffer(AUDIO_CHUNK_BYTES as u32) {
                             let mut dst_ptr = null_mut();
                             if abuf.Lock(&mut dst_ptr, None, None).is_ok() && !dst_ptr.is_null() {
-                                std::ptr::copy_nonoverlapping(
-                                    mixed_bytes.as_ptr(),
-                                    dst_ptr,
-                                    mixed_bytes.len(),
-                                );
+                                if all_silent {
+                                    std::ptr::write_bytes(dst_ptr, 0, AUDIO_CHUNK_BYTES);
+                                } else {
+                                    // Convert f32 -> PCM16 directly into MF buffer (eliminates intermediate byte buffer & memcpy).
+                                    let dst_i16 = dst_ptr as *mut i16;
+                                    for (idx, &f) in mixed_floats.iter().enumerate() {
+                                        let s16 = (f.clamp(-1.0, 1.0) * 32767.0) as i16;
+                                        std::ptr::write_unaligned(dst_i16.add(idx), s16.to_le());
+                                    }
+                                }
                                 let _ = abuf.Unlock();
-                                let _ = abuf.SetCurrentLength(mixed_bytes.len() as u32);
+                                let _ = abuf.SetCurrentLength(AUDIO_CHUNK_BYTES as u32);
 
                                 if let Ok(asample) = MFCreateSample() {
                                     let _ = asample.SetSampleTime(atime);
@@ -2951,11 +3133,14 @@ impl WgcMonitorCapture {
         })
     }
 
+    /// Copies the latest WGC frame directly into `direct_target` when native-sized (single GPU copy),
+    /// or into `staging_tex` for letterbox/ARGB fallback. Returns `Some(was_direct)` on new frame.
     #[allow(clippy::too_many_arguments)]
     unsafe fn acquire_latest_frame(
         &mut self,
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
+        direct_target: Option<&ID3D11Texture2D>,
         staging_tex: &mut Option<ID3D11Texture2D>,
         staging_w: &mut u32,
         staging_h: &mut u32,
@@ -2963,9 +3148,9 @@ impl WgcMonitorCapture {
         cap_width: u32,
         cap_height: u32,
         need_ring_clear: &mut bool,
-    ) -> bool {
+    ) -> Option<bool> {
         let Some(ref frame_pool) = self.frame_pool else {
-            return false;
+            return None;
         };
         let mut latest = None;
         while let Ok(frame) = frame_pool.TryGetNextFrame() {
@@ -2974,7 +3159,7 @@ impl WgcMonitorCapture {
             }
         }
         let Some(frame) = latest else {
-            return false;
+            return None;
         };
 
         if let Ok(csz) = frame.ContentSize() {
@@ -2995,7 +3180,7 @@ impl WgcMonitorCapture {
             }
         }
 
-        let mut copied = false;
+        let mut copied: Option<bool> = None;
         if let Ok(surface) = frame.Surface() {
             if let Ok(access) = surface.cast::<IDirect3DDxgiInterfaceAccess>() {
                 if let Ok(wgc_tex) = access.GetInterface::<ID3D11Texture2D>() {
@@ -3005,23 +3190,36 @@ impl WgcMonitorCapture {
                         && wgc_desc.Height > 0
                         && wgc_desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM
                     {
-                        if staging_tex.is_none()
-                            || wgc_desc.Width != *staging_w
-                            || wgc_desc.Height != *staging_h
-                        {
-                            *staging_w = wgc_desc.Width;
-                            *staging_h = wgc_desc.Height;
-                            let mut new_desc = *tex_desc;
-                            new_desc.Width = *staging_w;
-                            new_desc.Height = *staging_h;
-                            *staging_tex = None;
-                            let _ = device.CreateTexture2D(&new_desc, None, Some(staging_tex));
-                            *need_ring_clear = *staging_w != cap_width || *staging_h != cap_height;
+                        if let Some(ctex) = direct_target {
+                            if wgc_desc.Width == cap_width && wgc_desc.Height == cap_height {
+                                *staging_w = cap_width;
+                                *staging_h = cap_height;
+                                *staging_tex = None;
+                                *need_ring_clear = false;
+                                context.CopyResource(ctex, &wgc_tex);
+                                context.Flush();
+                                copied = Some(true);
+                            }
                         }
-                        if let Some(ref stex) = staging_tex {
-                            context.CopyResource(stex, &wgc_tex);
-                            context.Flush();
-                            copied = true;
+                        if copied.is_none() {
+                            if staging_tex.is_none()
+                                || wgc_desc.Width != *staging_w
+                                || wgc_desc.Height != *staging_h
+                            {
+                                *staging_w = wgc_desc.Width;
+                                *staging_h = wgc_desc.Height;
+                                let mut new_desc = *tex_desc;
+                                new_desc.Width = *staging_w;
+                                new_desc.Height = *staging_h;
+                                *staging_tex = None;
+                                let _ = device.CreateTexture2D(&new_desc, None, Some(staging_tex));
+                                *need_ring_clear = *staging_w != cap_width || *staging_h != cap_height;
+                            }
+                            if let Some(ref stex) = staging_tex {
+                                context.CopyResource(stex, &wgc_tex);
+                                context.Flush();
+                                copied = Some(false);
+                            }
                         }
                     }
                 }
@@ -3620,8 +3818,18 @@ fn convert_avcc_to_annex_b(avcc: &[u8]) -> Vec<u8> {
 }
 
 unsafe fn convert_sample_length_prefix_to_annex_b(sample: &IMFSample) {
-    let Ok(buf) = sample.ConvertToContiguousBuffer() else {
-        return;
+    // Fast path: MF SourceReader outputs single-buffer samples; GetBufferByIndex(0) avoids
+    // ConvertToContiguousBuffer() overhead across thousands of merged frames.
+    let buf = if sample.GetBufferCount().unwrap_or(0) == 1 {
+        let Ok(b) = sample.GetBufferByIndex(0) else {
+            return;
+        };
+        b
+    } else {
+        let Ok(b) = sample.ConvertToContiguousBuffer() else {
+            return;
+        };
+        b
     };
     let mut p_data = null_mut();
     let mut cur_len = 0u32;
@@ -4080,10 +4288,9 @@ pub fn resolve_game_name_for_exe_path(exe_path: &Path, custom_map: &str) -> Stri
     clean_exe_stem_name(&path_str)
 }
 
-/// Queries the foreground window's `(pid, exe_path, display_affinity)` via
-/// `GetForegroundWindow` -> `GetWindowDisplayAffinity` -> `GetWindowThreadProcessId` -> `QueryFullProcessImageNameW`.
-/// Returns `None` if the foreground window belongs to the current `NVLiteReplay` process.
-pub fn detect_foreground_window_info() -> Option<(u32, PathBuf, u32)> {
+/// Lightweight foreground window probe returning `(hwnd_raw, pid, display_affinity)`
+/// with zero process handle open and zero disk I/O.
+fn detect_foreground_hwnd_pid_affinity() -> Option<(isize, u32, u32)> {
     unsafe {
         let hwnd = GetForegroundWindow();
         if hwnd.0.is_null() {
@@ -4096,6 +4303,12 @@ pub fn detect_foreground_window_info() -> Option<(u32, PathBuf, u32)> {
         }
         let mut affinity: u32 = 0;
         let _ = GetWindowDisplayAffinity(hwnd, &mut affinity);
+        Some((hwnd.0 as isize, pid, affinity))
+    }
+}
+
+fn query_process_exe_path(pid: u32) -> Option<PathBuf> {
+    unsafe {
         let hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let mut buf = [0u16; 1024];
         let mut len = buf.len() as u32;
@@ -4114,9 +4327,18 @@ pub fn detect_foreground_window_info() -> Option<(u32, PathBuf, u32)> {
         if path_str.trim().is_empty() {
             None
         } else {
-            Some((pid, PathBuf::from(path_str), affinity))
+            Some(PathBuf::from(path_str))
         }
     }
+}
+
+/// Queries the foreground window's `(pid, exe_path, display_affinity)` via
+/// `GetForegroundWindow` -> `GetWindowDisplayAffinity` -> `GetWindowThreadProcessId` -> `QueryFullProcessImageNameW`.
+/// Returns `None` if the foreground window belongs to the current `NVLiteReplay` process.
+pub fn detect_foreground_window_info() -> Option<(u32, PathBuf, u32)> {
+    let (_hwnd, pid, affinity) = detect_foreground_hwnd_pid_affinity()?;
+    let exe_path = query_process_exe_path(pid)?;
+    Some((pid, exe_path, affinity))
 }
 
 pub fn detect_foreground_process() -> Option<(u32, PathBuf)> {
@@ -5290,17 +5512,21 @@ mod tests {
                     let mut sh = mon.height;
                     let mut clear = false;
                     for _ in 0..8 {
-                        if wgc.acquire_latest_frame(
-                            &dev,
-                            &_ctx,
-                            &mut staging,
-                            &mut sw,
-                            &mut sh,
-                            &tex_desc,
-                            mon.width,
-                            mon.height,
-                            &mut clear,
-                        ) {
+                        if wgc
+                            .acquire_latest_frame(
+                                &dev,
+                                &_ctx,
+                                None,
+                                &mut staging,
+                                &mut sw,
+                                &mut sh,
+                                &tex_desc,
+                                mon.width,
+                                mon.height,
+                                &mut clear,
+                            )
+                            .is_some()
+                        {
                             break;
                         }
                         thread::sleep(Duration::from_millis(15));
